@@ -26,7 +26,8 @@ There is one worker for each run. It handles new events, and it looks at every o
 
 - **Store first, work later.** The event API only stores. A slow model or bank can never delay the answer to the city.
 - **An action is stored before it is sent.** After a crash we know that it may have happened, and check before sending it again.
-- **Run ids repeat.** The same run id and event number with other content means a new run, so old records are never mixed with new ones.
+- **Run ids repeat.** The same run id and event number with other content means a new run, and so do a second start, a new token for a bank, or an event after the end. Old records are never mixed with new ones. When a late event could belong to either of two runs, the inbox of the newest one decides.
+- **The city knows a freeze best.** Events can come late, twice or in the wrong order, so the state of a freeze is read from the city before we store it, and again before a case is closed.
 - **One process.** A lock for each case prevents double work. Two runs are far below what one process can do.
 - **PostgreSQL for everything.** It is the queue, the memory and the archive. No second system can disagree with it.
 

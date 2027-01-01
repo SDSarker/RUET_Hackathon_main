@@ -14,29 +14,46 @@ MAX_ATTEMPTS = 5
 RENEW_WHEN_LEFT = 3 / 4
 
 
-def police_file(case: CaseFile) -> str | None:
-    """A police report whose details agreed with the bank records."""
-    return next((f for f, report in case.state.police_files.items() if report["matches"]), None)
+def police_file(case: CaseFile, account: str) -> str | None:
+    """A police report that agreed with the records, about a payment whose money reached this account."""
+    stolen = case.origins.get(account, set())
+    return next((f for f, r in case.state.police_files.items() if r["matches"] and stolen & set(r["transfers"])), None)
 
 
 def needs_police(case: CaseFile, bank: str, limit: int | None, amount: int) -> bool:
     return (limit is not None and amount > limit) or (bank in case.state.need_police)
 
 
-def choose_terms(case: CaseFile, rule: BankRule, amount: int) -> FreezeTerms | None:
-    """An ordinary freeze when its proof is complete, otherwise a temporary one."""
-    permanent = rule.permanent
-    if permanent:
-        police = "POLICE_REPORT" in permanent.proofs or needs_police(case, rule.bank, permanent.police_report_above, amount)
-        if not police or police_file(case):
-            return permanent
-    return rule.temporary
+def missing_proof(case: CaseFile, terms: FreezeTerms, bank: str, amount: int, account: str) -> set[str]:
+    """What these terms want from the caller and we don't have."""
+    wanted = {"STATEMENT"} if "STATEMENT" in terms.proofs or bank in case.state.need_all_proof else set()
+    if "POLICE_REPORT" in terms.proofs or needs_police(case, bank, terms.police_report_above, amount):
+        wanted.add("POLICE_REPORT")
+    have = {"STATEMENT": case.statement(), "POLICE_REPORT": police_file(case, account)}
+    return {proof for proof in wanted if not have[proof]}
+
+
+def choose_terms(case: CaseFile, rule: BankRule, amount: int, account: str, now: bool = True) -> FreezeTerms | None:
+    """An ordinary freeze when its proof is complete or nothing else exists, otherwise a temporary one.
+
+    With `now`, a temporary freeze whose proof is complete is better than waiting for any proof of the
+    ordinary one. Without it, only a police report is worth avoiding: a statement comes soon enough.
+    """
+    permanent, temporary = rule.permanent, rule.temporary
+    if not permanent or not temporary:
+        return permanent or temporary
+    missing = missing_proof(case, permanent, rule.bank, amount, account)
+    if "POLICE_REPORT" in missing:
+        return temporary
+    if missing and now and not missing_proof(case, temporary, rule.bank, amount, account):
+        return temporary
+    return permanent
 
 
 def proof_for(case: CaseFile, proofs: list[str], account: str, refs: list[str], police: bool) -> list[str] | None:
     """The evidence ids to send. None when something that the bank needs is still missing."""
     evidence = [*refs, account]
-    statement, report = case.statement(), police_file(case)
+    statement, report = case.statement(), police_file(case, account)
     if "STATEMENT" in proofs and not statement:
         return None
     if (police or "POLICE_REPORT" in proofs) and not report:
@@ -44,10 +61,40 @@ def proof_for(case: CaseFile, proofs: list[str], account: str, refs: list[str], 
     return evidence + [e for e in (statement, report) if e]
 
 
+async def _ask_for_proof(case: CaseFile, terms: FreezeTerms, proofs: list[str], account: str, police: bool) -> bool:
+    """Ask for exactly what is missing. False when the caller has none of it, so waiting is no use."""
+    missing = {}
+    if "STATEMENT" in proofs and not case.statement():
+        missing["HOW_IT_HAPPENED"] = f"{terms.cite} wants the caller's statement"
+    if (police or "POLICE_REPORT" in proofs) and not police_file(case, account):
+        missing["POLICE_REPORT"] = f"{terms.cite} wants a police report"
+    for info, why in missing.items():
+        await case.ask(info, why)
+    hopeless = [i for i in missing if (answer := case.answer(i)) and answer.status != "LATER"]
+    for info in hopeless:
+        case.doubt(f"{terms.cite} wants proof for {account} that the caller could not give: {info.replace('_', ' ').lower()}")
+    return not hopeless
+
+
+async def rule_is_unread(case: CaseFile, rule: BankRule) -> bool:
+    """A bank changed its rule and we couldn't read it yet. Citing it for the old terms would be a guess."""
+    if not rule.unread:
+        return False
+    names = ", ".join(rule.unread)
+    await case.tell_once(
+        f"unread-{names}", "DECISION", f"Waiting for the new rule of {rule.bank}",
+        "The new document isn't read yet. It is tried again every minute", documents=rule.unread, bank=rule.bank,
+        unsure=f"{names} could not be read yet",
+    )  # fmt: skip
+    return True
+
+
 async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Assessment) -> bool:
     """Take the next step towards freezing this money. False when there is nothing more to try."""
     run, bank = case.run, account.bank
     rule = await run.rule(bank)
+    if await rule_is_unread(case, rule):
+        return True
     mine = [f for f in await case.freezes() if f["account_id"] == account.id and f["status"] in HOLDING]
     requests = [a for a in await case.actions("REQUEST_FREEZE") if a["request"]["account_id"] == account.id]
     pending = [a for a in requests if a["status"] in OPEN_ACTIONS]
@@ -61,7 +108,7 @@ async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Ass
     if len(refusals) + sum(a["status"] == "FAILED" for a in requests) >= MAX_ATTEMPTS:
         case.doubt(f"{account.bank} kept refusing to freeze money in {account.id}")
         return False
-    terms = choose_terms(case, rule, missing)
+    terms = choose_terms(case, rule, missing, account.id)
     if terms is None:
         why = f"{bank} allows no freeze with the proof we have"
         await case.tell_once(f"no-terms-{account.id}", "DECISION", f"No freeze possible yet in {account.id}", why, bank=bank)
@@ -80,11 +127,11 @@ async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Ass
     proofs = [*terms.proofs, *(["STATEMENT"] if bank in case.state.need_all_proof else [])]
     evidence = proof_for(case, proofs, account.id, holding.refs, police)
     if evidence is None:
-        await case.ask("HOW_IT_HAPPENED", f"{terms.cite} wants the caller's statement before a freeze")
+        wait = await _ask_for_proof(case, terms, proofs, account.id, police)
         why = f"{terms.cite} needs more proof. Asking without it would only cost time"
         await case.tell_once(f"wait-{account.id}", "DECISION", f"Waiting for proof to freeze {account.id}", why,
                              documents=[terms.cite], bank=bank)  # fmt: skip
-        return True
+        return wait or bool(pending)
 
     if terms.approval_above and missing > terms.approval_above:
         approval = await _approval(case, account, missing, terms, holding.refs)
@@ -116,6 +163,8 @@ async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Ass
             unsure="" if account.full else f"{bank} isn't connected: owner and balance can't be seen",
         )
         missing -= part
+        if terms.single_request:
+            break  # the rest would need a second request, which this bank refuses
     return True
 
 
@@ -144,15 +193,20 @@ async def keep_frozen(case: CaseFile, refs_by_account: dict[str, list[str]]) -> 
         secure = held["kind"] == "PERMANENT" and held["status"] == "ACTIVE"
         if held["status"] not in HOLDING or secure or held["account_id"] in case.state.cleared:
             continue
+        if held["status"] == "STARTING" and held["kind"] == "PERMANENT":
+            waiting = True  # accepted, but not active yet
+            continue
         confirmations = [a for a in await case.actions("CONFIRM_FREEZE") if a["request"]["freeze_id"] == held["freeze_id"]]
         if any(a["status"] in OPEN_ACTIONS for a in confirmations):
             waiting = True
             continue
-        refused = sum((a["result"] or {}).get("status") == "REJECTED" for a in confirmations)
+        refused = sum(a["status"] == "FAILED" or (a["result"] or {}).get("status") == "REJECTED" for a in confirmations)
         if refused >= MAX_ATTEMPTS:
             case.doubt(f"{held['bank']} did not confirm the freeze on {held['account_id']}")
             continue
         waiting = True
+        if await rule_is_unread(case, await case.run.rule(held["bank"])):
+            continue
         refs = refs_by_account.get(held["account_id"], [])
         if not await _confirm(case, held, refs):
             await _renew(case, held, refs)
@@ -166,7 +220,7 @@ async def _confirm(case: CaseFile, held: dict, refs: list[str]) -> bool:
         terms, proofs = rule.temporary, rule.temporary.confirm_proofs or rule.temporary.proofs
         limit = terms.confirm_police_report_above
     else:  # a permanent freeze whose rule changed: it must meet the new one
-        terms = choose_terms(case, rule, amount) or rule.permanent or rule.temporary
+        terms = choose_terms(case, rule, amount, account, now=False)
         proofs, limit = (terms.proofs, terms.police_report_above) if terms else ([], None)
     if terms is None:
         return False
@@ -175,10 +229,7 @@ async def _confirm(case: CaseFile, held: dict, refs: list[str]) -> bool:
         proofs = [*proofs, "STATEMENT"]
     evidence = proof_for(case, proofs, account, refs, police)
     if evidence is None:
-        if "STATEMENT" in proofs and not case.statement():
-            await case.ask("HOW_IT_HAPPENED", f"{terms.cite} wants the caller's statement to confirm the freeze")
-        if police or "POLICE_REPORT" in proofs:
-            await case.ask("POLICE_REPORT", f"{terms.cite} wants a police report to confirm {taka(amount)}")
+        await _ask_for_proof(case, terms, proofs, account, police)
         return False
     request = {
         "type": "CONFIRM_FREEZE",

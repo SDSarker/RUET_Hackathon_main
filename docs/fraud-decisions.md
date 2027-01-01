@@ -11,12 +11,12 @@ flowchart TD
   S -->|below 3| N[Leave it alone]
   Fr --> P{Permanent?}
   P -- no --> R[Renew it, and confirm with the police report]
-  P -- yes --> G[Guard it until the end of the night]
+  P -- yes --> G[Close the case, and confirm again if the rule changes]
 ```
 
 ## Scoring an account
 
-Each sign adds or removes points and is written into the case with its reason. One sign proves nothing (City Notice 3), so a freeze needs at least two signs and 5 points.
+Each sign adds or removes points and is written into the case with its reason. One sign proves nothing (City Notice 3), so a freeze needs 5 points and at least two signs from the records, one of them strong (2 points or more). What the caller says adds one point, but it is a claim and never counts as a sign.
 
 Signs against an account are, for example: it never dealt with the sender before, the sum is far above its own usual month, it was silent for months, the money left again within minutes, or its phone is shared with another account in the case. Signs for it are, for example: a business with steady trade, earlier payments from the same sender, or an agent who cashes out for many people.
 
@@ -24,18 +24,40 @@ The amounts are compared with **the account's own history**, not with fixed limi
 
 ## Following the money
 
-Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. The trail ends at honest shops. It is calculated again at every look, so new transfers are followed at once. See [`trace.py`](../backend/app/engine/trace.py).
+Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. Many small payments count too when together they move half of what arrived. The trail ends at honest shops, and at the victim when money comes back. It is calculated again at every look, so new transfers are followed at once. See [`trace.py`](../backend/app/engine/trace.py).
+
+## More than one stolen payment
+
+Thieves often empty an account in several payments. When the caller names one of them and the amount is not complete, we look for others: minutes apart, and to somebody who was never paid before. They count only if they fit the missing amount together. If more than one choice fits, none is counted and we ask the caller.
 
 ## Corrections by officers
 
-When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. A later account of the same type with similar signs gets 3 points less, or more, and the case shows the correction. It changes the balance but can't decide alone: strong new evidence still counts.
+When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. The same account gets 5 points less, or more, in a later case. Another account of the same type with similar signs gets 1, so that one customer's story can't stop the freeze of the next clear theft. The case shows the correction, where it came from, and the score before and after. It changes the balance but can't decide alone: it never counts as one of the two signs.
 
 ## Bank rules
 
-Gemini reads each document once and fills in a form: proofs, limits, approvals, duration, night desk. Code then decides which document is in force, following City Notice 1: unknown offices have no authority, replaced and future documents don't count, and a circular wins over a manual. Nothing in the code names a certain bank's limit. When a rule changes during a run, the new document goes through the same path. See [`resolve.py`](../backend/app/rules/resolve.py).
+Gemini reads each document once and fills in a form: proofs, limits, approvals, duration, night desk. Code then decides which document is in force, following City Notice 1: unknown offices have no authority, replaced and future documents don't count, and a circular wins over a manual. Nothing in the code names a certain bank's limit. When a rule changes during a run, the new document goes through the same path. Until it is read, requests to that bank wait, because citing it for the old terms would be a guess. See [`resolve.py`](../backend/app/rules/resolve.py).
 
 If a bank's answer differs from its document, the answer wins, and the next request includes what the bank asked for.
 
+Some banks offer a permanent and a temporary freeze. We ask for the permanent one when its proof is complete. If a proof is missing and the temporary one needs less, we take the temporary one at once and confirm it when the proof arrives.
+
+Rules count only when all documents of that bank are read, because one missing circular could change them.
+
+## Police reports
+
+A report counts only when it names payments that we had already found in the records, its amount is the sum of exactly those, and its victim is certainly the customer. Words alone are no report: there must be a file. It supports only freezes of money that came from those payments. Each file is judged on its own. Payments that only an unfitting report names are leads: we look at them when nothing else led to a payment.
+
+## Counting the result
+
+Original loss = returned + frozen + what was taken out or not found in time. The case shows each part. It is `RECOVERED` only when less than 300 Tk is missing.
+
 ## Releasing money
 
-A release needs proof that the caller owns the account, a statement about the money, and records that support it, such as earlier payments from the same employer. A code sent to a phone proves nothing when the SIM changed within 72 hours (City Notice 2).
+A release needs proof that the caller owns the account, a statement about the very payment that was frozen, records that support it, such as earlier payments from the same employer, and every proof that the bank's own rule lists. If anything is missing, or the statement could not be checked, the money stays frozen. A code sent to a phone proves nothing when the SIM changed within 72 hours (City Notice 2), so then only a login as the owner counts.
+
+First we check who is asking. Somebody who can't prove that the account is theirs gets the same answer whether it is frozen or not. Then we look for the payment that the freeze holds. Our own freezes name their payments, and a freeze from an earlier shift must fit one recent payment. If two payments could be meant, also two from the same sender, the money stays frozen.
+
+An accepted request is not yet a release. The case ends as `RELEASED` only when the city shows the freeze as released.
+
+A release clears the account in that one case. If money from another victim reaches the same account, it is judged anew.

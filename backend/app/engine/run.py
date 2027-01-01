@@ -2,7 +2,7 @@
 
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 
 from app import db
 from app.city.client import CityClient, CityError
@@ -22,9 +22,10 @@ class Run:
     ends_at: datetime | None = None
     seconds_per_minute: int = 9
     clock_started: datetime | None = None
+    ended: bool = False
     connected: set[str] = field(default_factory=set)
     _accounts: dict[str, tuple[float, Account]] = field(default_factory=dict)
-    _rules: dict[str, BankRule] = field(default_factory=dict)
+    _rules: dict[tuple[str, date], BankRule] = field(default_factory=dict)
 
     @classmethod
     async def load(cls, pk: int, city: CityClient) -> "Run":
@@ -38,6 +39,7 @@ class Run:
             ends_at=record["ends_at"],
             seconds_per_minute=record["seconds_per_minute"] or 9,
             clock_started=record["clock_started"],
+            ended=record["status"] == "ENDED",
             connected={b["bank"] for b in banks},
         )
 
@@ -49,6 +51,15 @@ class Run:
         """City time. Worked out from the start, so it is right again after a restart."""
         real = (datetime.now(UTC) - self.clock_started).total_seconds()
         return (self.starts_at + timedelta(minutes=real / self.seconds_per_minute)).astimezone(DHAKA)
+
+    async def sync_clock(self) -> None:
+        """Set the clock by the city's own time. Our time of hearing about the start can be late."""
+        state = await self.city.run(self.run_id)
+        if state["status"] != "RUNNING" or not self.starts_at:
+            return
+        gone = (datetime.fromisoformat(state["at"]) - self.starts_at).total_seconds() / 60
+        self.clock_started = datetime.now(UTC) - timedelta(seconds=self.city_minutes(gone))
+        await db.run("UPDATE runs SET clock_started = %s WHERE id = %s", self.clock_started, self.pk)
 
     def minutes_left(self) -> float:
         return (self.ends_at - self.now()).total_seconds() / 60
@@ -78,9 +89,14 @@ class Run:
         self._accounts.pop(account_id, None)
 
     async def rule(self, bank: str) -> BankRule:
-        if bank not in self._rules:
-            self._rules[bank] = await rule_for(self.pk, bank, self.now().date())
-        return self._rules[bank]
+        """The bank's rule as of now. At midnight another document can come into force."""
+        today = self.now().date()
+        if (bank, today) not in self._rules:
+            rule = await rule_for(self.pk, bank, today)
+            if rule.unread:
+                return rule
+            self._rules[bank, today] = rule
+        return self._rules[bank, today]
 
     def forget_rules(self) -> None:
         self._rules.clear()

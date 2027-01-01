@@ -3,6 +3,7 @@ import { BANKS, taka, usd, useLive } from "../api";
 import { Empty, Loading, Tag } from "../parts/common";
 
 type Overview = {
+  documents: number;
   runs: { id: number; run_id: string; status: string; messages: number; cases: number; open_cases: number; frozen: number; cost_usd: number }[];
   banks: { bank: string; cases: number; freezes: number; frozen: number; failures: number }[];
   cost: { total_usd: number; calls: number; failed: number; preparation_usd: number };
@@ -16,6 +17,8 @@ export function OverviewPage() {
   return (
     <>
       <h1>Overview</h1>
+      {data.documents > 0 ? <p className="lead">{data.documents} bank documents are loaded.</p> : (
+        <p className="error" role="alert">No bank documents are loaded, so nothing can be frozen. The service tries again every minute.</p>)}
       <h2>Runs</h2>
       {!data.runs.length ? <Empty>No run yet. Banks connect here when Byte City starts one.</Empty> : (
         <div className="table-wrap"><table>

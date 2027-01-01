@@ -46,9 +46,9 @@ async def transaction():
         yield connection
 
 
-async def rows(query: str, *args: Any) -> list[dict]:
+async def rows(query: str, *args: Any, **named: Any) -> list[dict]:
     async with _pool.connection() as connection:
-        cursor = await connection.execute(query, args)
+        cursor = await connection.execute(query, named or args)
         return await cursor.fetchall()
 
 

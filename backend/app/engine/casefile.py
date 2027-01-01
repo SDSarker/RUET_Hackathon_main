@@ -10,15 +10,20 @@ from pydantic import BaseModel, Field
 from app import db
 from app.city.client import CityError, CityUnreachable
 from app.engine.records import bank_of
-from app.engine.run import Run
+from app.engine.run import DHAKA, Run
 
 log = logging.getLogger(__name__)
 OPEN_ACTIONS = ("SENDING", "UNKNOWN", "STARTED")
 HOLDING = ("STARTING", "ACTIVE", "UNDER_REVIEW")
 
-GUARD = "guard"  # note: the money is frozen, and the case waits for the end of the night
 LIST_IS_OLD = 2.5  # city minutes
 MAX_LISTS = 12
+
+# SQL: whether the cases `me` and `c` have the same victim, by an account that lost money or by the owner who wrote.
+SAME_VICTIM = """(EXISTS (SELECT 1 FROM case_accounts x JOIN case_accounts y USING (account_id)
+      WHERE x.case_pk = me.id AND y.case_pk = c.id AND x.role = 'VICTIM' AND y.role = 'VICTIM')
+   OR EXISTS (SELECT 1 FROM jsonb_array_elements(me.state->'reporters') p, jsonb_array_elements(c.state->'reporters') q
+      WHERE p->>'customer_id' = q->>'customer_id' AND (p->>'owner')::boolean AND (q->>'owner')::boolean))"""
 
 
 class Reporter(BaseModel):
@@ -39,6 +44,7 @@ class Answer(BaseModel):
     """What came back after we asked a caller for something."""
 
     status: str
+    message_id: str | None = None  # the message we asked about: it tells who gave this answer
     evidence_id: str | None = None
     text: str = ""
     files: list[str] = Field(default_factory=list)
@@ -51,6 +57,7 @@ class CaseState(BaseModel):
     claimed_amount: int | None = None
     claimed_refs: list[str] = Field(default_factory=list)
     claimed_accounts: list[str] = Field(default_factory=list)
+    leads: list[str] = Field(default_factory=list)  # transfers named only by a police report that did not fit
     answers: dict[str, Answer] = Field(default_factory=dict)
     police_files: dict[str, dict] = Field(default_factory=dict)  # file id -> what the report says
     roles: dict[str, str] = Field(default_factory=dict)  # account -> last role, to log only changes
@@ -60,7 +67,8 @@ class CaseState(BaseModel):
     need_police: list[str] = Field(default_factory=list)  # banks that refused without a police report
     flip_channel: list[str] = Field(default_factory=list)  # banks whose channel answer was not as documented
     notes: list[str] = Field(default_factory=list)  # one-time decisions already written to the story
-    freeze_id: str | None = None  # release cases: the freeze in question
+    freeze_id: str | None = None  # release cases: the freeze in question, chosen once
+    release_account: str | None = None  # release cases: the account that the caller must prove to own
     code: str | None = None
 
 
@@ -71,11 +79,14 @@ class CaseFile:
         self.case_id: str = record["case_id"]
         self.kind: str = record["kind"]
         self.status: str = record["status"]
+        self.outcome: str | None = record["outcome"]
+        self.closing: dict | None = record["closing"]  # what we sent to close the case, until the city confirms it
         self.opened_at: datetime = record["opened_at"]
         self.state = CaseState.model_validate(record["state"])
         self.banks: set[str] = set(record["banks"])
         self.unsure: list[str] = list(record["unsure"])
         self.lock = asyncio.Lock()
+        self.origins: dict[str, set[str]] = {}  # account -> the stolen payments whose money reached it
 
     # Saving -----------------------------------------------------------------------------------------
 
@@ -107,23 +118,19 @@ class CaseFile:
         return case
 
     async def attach(self, message_id: str) -> None:
-        """Link a message, and what was recorded for it before the case existed."""
-        for table, column in (("messages", "id"), ("steps", "message_id"), ("llm_calls", "message_id")):
-            await db.run(
-                f"UPDATE {table} SET case_pk = %s WHERE run_pk = %s AND {column} = %s",
-                self.pk,
-                self.run.pk,
-                message_id,
-            )
+        """Link a message, and what was recorded for it before the case existed. Saved in one piece with the state."""
+        links = (("messages", "id"), ("steps", "message_id"), ("llm_calls", "message_id"))
+        query = "UPDATE {} SET case_pk = %s WHERE run_pk = %s AND {} = %s"
+        await self.save(*((query.format(t, c), self.pk, self.run.pk, message_id) for t, c in links))
 
-    async def save(self) -> None:
-        await db.run(
-            "UPDATE cases SET state = %s, banks = %s, unsure = %s WHERE id = %s",
-            db.json(self.state.model_dump(mode="json")),
-            sorted(self.banks),
-            self.unsure,
-            self.pk,
-        )
+    async def save(self, *also: tuple) -> None:
+        """Save the state, together with other statements (query, values...) or not at all."""
+        state = db.json(self.state.model_dump(mode="json"))
+        mine = "UPDATE cases SET state = %s, banks = %s, unsure = %s WHERE id = %s"
+        async with db.transaction() as connection:
+            await connection.execute(mine, (state, sorted(self.banks), self.unsure, self.pk))
+            for query, *values in also:
+                await connection.execute(query, values)
 
     # The story --------------------------------------------------------------------------------------
 
@@ -147,8 +154,14 @@ class CaseFile:
         """Whom to ask: the owner when they have written, otherwise the first reporter."""
         return next((r for r in self.state.reporters if r.owner), self.state.reporters[0])
 
+    def counts(self, message_id: str | None) -> bool:
+        """Whether what the writer of this message says is evidence. Once the owner writes, only the owner's word is."""
+        writer = next((r for r in self.state.reporters if r.message_id == message_id), None)
+        return writer is None or writer.owner or not self.caller.owner
+
     def answer(self, info: str) -> Answer | None:
-        return self.state.answers.get(info)
+        given = self.state.answers.get(info)
+        return given if given and self.counts(given.message_id) else None
 
     def statement(self) -> str | None:
         """The best caller's statement to send as evidence."""
@@ -171,7 +184,9 @@ class CaseFile:
     async def ask(self, info: str, why: str) -> None:
         """Ask the caller once. Asking again would only repeat the answer."""
         for action in await self.actions("ASK_CALLER"):
-            if action["request"]["info"] == info and action["status"] != "FAILED":
+            # An answer from a relative doesn't count any more once the owner writes.
+            asked = action["request"]["info"] == info and action["request"]["message_id"] == self.caller.message_id
+            if asked and action["status"] != "FAILED":
                 return
         request = {"type": "ASK_CALLER", "info": info, "message_id": self.caller.message_id}
         await self.act(request, f"Ask the caller for {info.replace('_', ' ').lower()}", why)
@@ -249,8 +264,11 @@ class CaseFile:
         city_case = next((c for c in (await self.run.city.run(self.run.run_id))["cases"] if c["case_id"] == self.case_id), None)
         lost = [await self.run.city.action(self.run.run_id, i) for i in (city_case or {}).get("action_ids", []) if i not in known]
         for action in unclear:
-            match = next((a for a in lost if a["type"] == action["type"]), None)
-            if match:
+            # The city's actions don't say which account they were for. Two of a kind can't be told apart.
+            same_kind = [a for a in lost if a["type"] == action["type"]]
+            alone = sum(a["type"] == action["type"] for a in unclear) == 1
+            if len(same_kind) == 1 and alone:
+                match = same_kind[0]
                 lost.remove(match)
                 await self._started(action["key"], match["action_id"], match["ready_at"])
                 await self.tell("RESULT", "The unanswered request had worked", "Found it in the city's case file")
@@ -313,15 +331,18 @@ class CaseFile:
         return found
 
     async def finish(self, action: dict, result: dict) -> bool:
-        """Store a result. False if it was stored before, so that it is handled once."""
-        changed = await db.run(
-            "UPDATE actions SET status = 'DONE', result = %s WHERE key = %s AND status <> 'DONE'",
-            db.json(result),
-            action["key"],
-        )
-        if changed:
-            await self._use_result(action["request"], result, action["ready_at"] or self.run.now())
-        return bool(changed)
+        """Use a result once. False if that happened before. The caller holds the case's lock.
+
+        The action counts as done only after its effect is stored, in one piece with what we learned from
+        it. If we stop before that, the result is read from the city again and used again.
+        """
+        known = await db.row("SELECT status FROM actions WHERE key = %s", action["key"])
+        if known["status"] == "DONE":
+            return False
+        await self._use_result(action["request"], result, action["ready_at"] or self.run.now())
+        done = "UPDATE actions SET status = 'DONE', result = %s WHERE key = %s"
+        await self.save((done, db.json(result), action["key"]))
+        return True
 
     async def _use_result(self, request: dict, result: dict, since: datetime) -> None:
         kind = request["type"]
@@ -354,37 +375,61 @@ class CaseFile:
             await self.tell("RESULT", f"The bank refused: {reason.replace('_', ' ').lower()}", bank=bank)
             return
         if kind == "RELEASE_FREEZE":
-            await db.run(
-                "UPDATE freezes SET status = 'RELEASED' WHERE run_pk = %s AND freeze_id = %s",
-                self.run.pk,
-                request["freeze_id"],
-            )
-            await self.tell("RESULT", "The freeze was lifted", bank=bank)
+            state = await self.freeze_state(request["freeze_id"])
+            title = "The freeze was lifted" if state == "RELEASED" else "The bank accepted the release, but has not lifted it yet"
+            await self.tell("RESULT", title, evidence=[request["freeze_id"]], bank=bank)
             return
+        # "Accepted" is not "active", and the freeze may have ended or come under review since. The bank knows.
+        now = await self.run.city.freeze(self.run.run_id, result["freeze_id"])
         expires = None
-        if result.get("kind") == "TEMPORARY":
+        if now["kind"] == "TEMPORARY":
             terms = (await self.run.rule(bank)).temporary
             expires = since + timedelta(minutes=terms.minutes if terms and terms.minutes else 30)
         await db.run(
             """INSERT INTO freezes (run_pk, freeze_id, case_pk, account_id, bank, amount, kind, status, basis, at, expires_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (run_pk, freeze_id) DO UPDATE SET
-                 kind = EXCLUDED.kind, status = 'ACTIVE', basis = EXCLUDED.basis, expires_at = EXCLUDED.expires_at""",
+                 kind = EXCLUDED.kind, status = EXCLUDED.status, basis = EXCLUDED.basis, expires_at = EXCLUDED.expires_at""",
             self.run.pk,
             result["freeze_id"],
             self.pk,
             account,
             bank,
             request.get("amount") or known["amount"],
-            result.get("kind", "PERMANENT"),
-            request["basis"],
+            now["kind"],
+            now["status"],
+            now["basis"],
             since,
             expires,
         )
         amount = request.get("amount") or known["amount"]
-        ends = f", until {expires:%H:%M} unless confirmed" if expires else ""
-        title = f"Frozen: {amount:,} Tk in {account} ({result.get('kind', 'PERMANENT').lower()}{ends})"
+        ends = f", until {expires.astimezone(DHAKA):%H:%M} unless confirmed" if expires else ""
+        state = "" if now["status"] == "ACTIVE" else f", {now['status'].replace('_', ' ').lower()}"
+        title = f"Frozen: {amount:,} Tk in {account} ({now['kind'].lower()}{ends}{state})"
         await self.tell("RESULT", title, evidence=[result["freeze_id"]], bank=bank)
+
+    async def refresh_freezes(self) -> None:
+        """Compare the freezes that count with the city's own state. Events can come late or out of order."""
+        for held in await self.freezes():
+            if held["status"] in HOLDING:
+                await self.refresh_freeze(held)
+
+    async def freeze_state(self, freeze_id: str) -> str:
+        """The state in the city's records. It is stored too if this service made the freeze, in whichever case."""
+        ours = await db.row("SELECT * FROM freezes WHERE run_pk = %s AND freeze_id = %s", self.run.pk, freeze_id)
+        if ours:
+            return await self.refresh_freeze(ours)
+        return (await self.run.city.freeze(self.run.run_id, freeze_id))["status"]
+
+    async def refresh_freeze(self, held: dict) -> str:
+        now = await self.run.city.freeze(self.run.run_id, held["freeze_id"])
+        if (now["status"], now["kind"], now["basis"]) != (held["status"], held["kind"], held["basis"]):
+            await db.run(
+                "UPDATE freezes SET status = %s, kind = %s, basis = %s WHERE run_pk = %s AND freeze_id = %s",
+                now["status"], now["kind"], now["basis"], self.run.pk, held["freeze_id"],
+            )  # fmt: skip
+            self.run.forget(held["account_id"])
+        return now["status"]
 
     def _learn_from(self, bank: str | None, reason: str) -> None:
         """The API's answer wins over what we read in a document."""
@@ -400,31 +445,66 @@ class CaseFile:
             elif bank not in target:
                 target.append(bank)
 
-    @property
-    def standing_guard(self) -> bool:
-        return GUARD in self.state.notes
-
-    async def stand_guard(self) -> None:
-        self.state.notes.append(GUARD)
-        await self.save()
-
-    async def reply(self, message_id: str, text: str) -> None:
-        await reply(self.run, message_id, text, self.pk)
+    async def leave_unfinished(self) -> None:
+        """The run ended first. The record must not claim that the city has our answer, unless it has."""
+        if self.closing and (outcome := await self._outcome_in_city()):
+            await self._closed(outcome)
+            return
+        self.status = "UNFINISHED"
+        await db.run("UPDATE cases SET status = 'UNFINISHED' WHERE id = %s", self.pk)
+        await self.tell("ERROR", "The run ended before this case was closed")
 
     async def close(self, outcome: str, to_caller: str, to_bank: str, reason: str, evidence: list[str]) -> None:
-        body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
+        """Close the case. What we send is stored first, so that our record and the city's can't differ.
+
+        When the answer gets lost, the case may be closed already. Then exactly the same is sent again.
+        """
+        if not self.closing:
+            body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
+            await self._plan_closing({"body": body, "reason": reason, "sent": False})
+        await self.close_again()
+
+    async def close_again(self) -> None:
+        plan = self.closing
         try:
-            await self.run.city.close_case(self.run.run_id, self.case_id, body)
+            await self.run.city.close_case(self.run.run_id, self.case_id, plan["body"])
         except CityError as error:
-            if error.code not in ("CASE_CLOSED", "RUN_FINISHED"):
+            if error.code == "RUN_FINISHED":
+                await self.leave_unfinished()
+                return
+            if error.code != "CASE_CLOSED":
+                if error.status == 504:
+                    await self._plan_closing(plan | {"sent": True})
+                elif not plan["sent"]:
+                    await self._plan_closing(None)  # certainly not closed, so the next try may say something new
                 raise
-        self.status = "CLOSED"
+            await self._closed(await self._outcome_in_city() or plan["body"]["outcome"])
+            return
+        except CityUnreachable:
+            await self._plan_closing(plan | {"sent": True})
+            raise
+        await self._closed(plan["body"]["outcome"])
+
+    async def _plan_closing(self, plan: dict | None) -> None:
+        self.closing = plan
+        await db.run("UPDATE cases SET closing = %s WHERE id = %s", db.json(plan) if plan else None, self.pk)
+
+    async def _outcome_in_city(self) -> str | None:
+        """How the city's record says that this case was closed, or None if it is open there."""
+        cases = (await self.run.city.run(self.run.run_id))["cases"]
+        return next((c["outcome"] for c in cases if c["case_id"] == self.case_id and c["closed_at"]), None)
+
+    async def _closed(self, outcome: str) -> None:
+        body, reason = self.closing["body"], self.closing["reason"]
+        if outcome != body["outcome"]:
+            self.doubt(f"The city's record says {outcome}, and we had meant {body['outcome']}")
+        self.status, self.outcome, self.closing = "CLOSED", outcome, None
         await db.run(
             """UPDATE cases SET status = 'CLOSED', outcome = %s, message_to_caller = %s, report_to_bank = %s,
-                                closed_at = %s WHERE id = %s""",
+                                closed_at = %s, closing = NULL WHERE id = %s""",
             outcome,
-            to_caller,
-            to_bank,
+            body["message_to_caller"],
+            body["report_to_bank"],
             self.run.now(),
             self.pk,
         )
@@ -432,7 +512,7 @@ class CaseFile:
             "CLOSE",
             f"Closed: {outcome.replace('_', ' ').lower()}",
             reason,
-            evidence=evidence,
+            evidence=body["evidence"],
             unsure="; ".join(self.unsure),
         )
         await self.save()
@@ -471,8 +551,8 @@ async def tell(
     )
 
 
-async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None) -> None:
-    """Answer a caller, and keep the answer. A bank that is down gets it a little later."""
+async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None, final: bool = False) -> None:
+    """Answer a caller. It counts as sent only when the city took it; otherwise the event is tried again."""
     for wait in (1, 2, 3):
         try:
             await run.city.reply(run.run_id, message_id, text)
@@ -481,8 +561,11 @@ async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None
             await asyncio.sleep(wait)
         except CityError as error:
             if error.status < 500:
-                log.warning("Reply to %s was refused: %s", message_id, error)
+                await tell(run, "ERROR", "The reply was refused", str(error), message_id=message_id, case_pk=case_pk)
                 return
             await asyncio.sleep(wait)
+    else:
+        raise CityUnreachable(f"The reply to {message_id} did not get through")
     await db.run("UPDATE messages SET reply = %s WHERE run_pk = %s AND id = %s", text, run.pk, message_id)
-    await tell(run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk)
+    detail = {"final": True} if final else None
+    await tell(run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk, detail=detail)

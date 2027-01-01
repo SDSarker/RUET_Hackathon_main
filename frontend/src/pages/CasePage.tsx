@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, BANKS, clock, taka, usd, useLive, words, type CaseAccount, type CaseDetail, type Step } from "../api";
+import { api, BANKS, clock, taka, usd, useLive, words, type CaseAccount, type CaseDetail, type Line, type Step } from "../api";
 import { caseState, Empty, Loading, Tag } from "../parts/common";
 import { MoneyMap } from "../parts/MoneyMap";
 
@@ -8,6 +8,8 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
   const { id } = useParams();
   const { data, error, reload } = useLive<CaseDetail>(`${base}/cases/${id}`, 4);
   if (!data) return <Loading error={error} />;
+  const victims = new Set(data.accounts.filter((a) => a.role === "VICTIM").map((a) => a.key));
+  const returned = data.flows.filter((f) => victims.has(f.to_key)).reduce((sum, f) => sum + f.stolen, 0);
   const lost = data.flows.filter((f) => f.to_account === "CASH").reduce((sum, f) => sum + f.stolen, 0);
   return (
     <>
@@ -21,6 +23,7 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
         {data.kind === "THEFT" && <>
           <div><dt>Stolen</dt><dd>{taka(data.stolen)}</dd></div>
           <div><dt>Frozen</dt><dd>{taka(data.frozen)}</dd></div>
+          {returned > 0 && <div><dt>Came back</dt><dd>{taka(returned)}</dd></div>}
           <div><dt>Taken out as cash</dt><dd>{taka(lost)}</dd></div>
         </>}
         <div><dt>LLM cost</dt><dd>{usd(data.cost_usd)}</dd></div>
@@ -44,7 +47,7 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
           {data.accounts.some((a) => a.role !== "VICTIM") && (
             <section><h2>Accounts on the trail</h2>
               {data.accounts.filter((a) => a.role !== "VICTIM").map((a) => (
-                <AccountCard key={a.account_id} account={a} caseId={data.id} canCorrect={base === "/bank" && a.own} onSaved={reload} />
+                <AccountCard key={a.key} account={a} caseId={data.id} canCorrect={base === "/bank" && a.own} onSaved={reload} />
               ))}</section>
           )}
           {data.linked.length > 0 && (
@@ -60,20 +63,49 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
                   <small>{f.freeze_id}, {f.kind.toLowerCase()}, under {f.basis}
                     {f.expires_at && f.status === "ACTIVE" && `, ends ${clock(f.expires_at)}`}</small></li>))}</ul></section>
           )}
+          {data.final_answers.length > 0 && (
+            <section><h2>Final answers</h2>{data.final_answers.map((a) => (
+              <article key={a.message_id} className="message">
+                <p><b>To {a.to}</b> <small>{clock(a.at)}, {data.kind === "THEFT" && !a.owner ? "not the account's owner, " : ""}
+                  {a.way === "CLOSED_CASE" ? "sent with the closed case" : `reply to ${a.message_id}`}</small></p>
+                <p className="reply">{a.text}</p>
+              </article>))}</section>
+          )}
           {data.messages.length > 0 && (
-            <section><h2>Messages</h2>{data.messages.map((m) => (
+            <section><h2>Conversation with the caller</h2>{data.messages.map((m) => (
               <article key={m.id} className="message">
                 <p><b>{m.customer}</b> <small>{clock(m.at)}, {m.bank}{m.files > 0 && `, ${m.files} file`}</small></p>
                 <blockquote>{m.text}</blockquote>
                 <p className="hint">{m.summary}</p>
-                {m.reply && <p className="reply">{m.reply}</p>}
+                {m.talk.map((line, i) => <TalkLine key={i} line={line} customer={m.customer} />)}
               </article>))}</section>
           )}
-          {data.message_to_caller && <section><h2>Told the caller</h2><p className="reply">{data.message_to_caller}</p></section>}
           {data.report_to_bank && <section><h2>Report to the bank</h2><p>{data.report_to_bank}</p></section>}
         </div>
       </div>
     </>
+  );
+}
+
+const QUESTIONS: Record<string, string> = {
+  SOURCE_OF_MONEY: "Where did the frozen money come from?", TRANSACTION_ID: "What is the transaction id?",
+  HOW_IT_HAPPENED: "How did it happen?", AMOUNT_AND_TIME: "How much was it, and when?", RECIPIENT: "Who received the money?",
+  PAYMENT_PROOF: "Can you send a proof of the payment?", POLICE_REPORT: "Can you send the police report?",
+  ONE_TIME_CODE: "Which code did we send to your phone?", RECENT_ACTIVITY: "What did you last use the account for?",
+};
+
+/** One turn of the conversation: the caller's words on grey, ours on green. */
+function TalkLine({ line, customer }: { line: Line; customer: string }) {
+  const ours = line.kind === "ASKED" || ["REPLIED", "FINAL", "CLOSED"].includes(line.kind);
+  const about = words(line.info ?? "").toLowerCase();
+  const label = { ASKED: "asked", AVAILABLE: about, LATER: about, NONE: about, REPLIED: "replied", FINAL: "final answer", CLOSED: "final answer" }[line.kind];
+  const text = line.kind === "ASKED" ? QUESTIONS[line.info ?? ""] ?? `Asked for: ${about}`
+    : line.text || (line.kind === "LATER" ? "Will send it later" : line.kind === "NONE" ? "Doesn't have it" : "");
+  return (
+    <div className="turn">
+      <p><b>{ours ? "Golden Hour" : customer}</b> <small>{clock(line.at)}, {label}{line.files > 0 && `, ${line.files} file`}</small></p>
+      {ours ? <p className="reply">{text}</p> : <blockquote>{text}</blockquote>}
+    </div>
   );
 }
 

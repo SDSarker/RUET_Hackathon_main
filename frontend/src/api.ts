@@ -5,7 +5,7 @@ export type Signal = { name: string; points: number; why: string };
 export type ListedCase = {
   id: number; case_id: string; kind: "THEFT" | "RELEASE"; status: string; outcome: string | null; title: string;
   banks: string[]; unsure: string[]; opened_at: string; closed_at: string | null; run: number; run_id: string;
-  stolen: number; frozen: number; freeze_ends: string | null; under_review: boolean; on_guard: boolean; urgent: boolean;
+  stolen: number; frozen: number; freeze_ends: string | null; under_review: boolean; urgent: boolean;
   home_bank: string; cost_usd?: number;
 };
 export type Step = {
@@ -13,21 +13,23 @@ export type Step = {
   unsure: string; bank: string | null; detail: { signals?: Signal[] };
 };
 export type CaseAccount = {
-  account_id: string; bank: string; role: string; stolen_in: number; stolen_left: number; score: number | null;
+  key: string; account_id: string; bank: string; role: string; stolen_in: number; stolen_left: number; score: number | null;
   signals: Signal[]; own: boolean; corrected_to: string | null; correction: string | null;
 };
 export type Flow = {
-  ref: string; from_account: string; to_account: string; from_bank: string; to_bank: string; amount: number;
+  ref: string; from_account: string; to_account: string; from_key: string; to_key: string; from_bank: string; to_bank: string; amount: number;
   stolen: number; at: string;
 };
 export type Freeze = {
-  freeze_id: string; account_id: string; bank: string; amount: number; kind: string; status: string; basis: string;
+  freeze_id: string; account_id: string; key?: string; bank: string; amount: number; kind: string; status: string; basis: string;
   at: string; expires_at: string | null; case_id?: string; case_link?: number; run_id?: string;
 };
+export type Line = { at: string; kind: "ASKED" | "AVAILABLE" | "LATER" | "NONE" | "REPLIED" | "FINAL" | "CLOSED"; info: string | null; text: string; files: number };
 export type CaseDetail = ListedCase & {
-  viewer_is_home: boolean; cost_usd: number; llm_calls: number; message_to_caller: string | null;
+  viewer_is_home: boolean; cost_usd: number; llm_calls: number;
+  final_answers: { message_id: string; to: string; owner: boolean; at: string; way: "CLOSED_CASE" | "DIRECT_REPLY"; text: string }[];
   report_to_bank: string | null; steps: Step[]; accounts: CaseAccount[]; flows: Flow[]; freezes: Freeze[];
-  messages: { id: string; bank: string; at: string; text: string; customer: string; summary: string; reply: string | null; files: number }[];
+  messages: { id: string; bank: string; at: string; text: string; customer: string; summary: string; reply: string | null; files: number; talk: Line[] }[];
   linked: { id: number; case_id: string; title: string; account_id: string }[];
 };
 

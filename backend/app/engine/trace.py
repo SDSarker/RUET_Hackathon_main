@@ -7,6 +7,7 @@ from app.engine.records import CASH, Account, Payment, bank_of
 
 # Below this share of the stolen money, an outgoing payment is treated as the owner's own spending.
 CARRIES_SHARE = 0.2
+SMALL_PARTS_SHARE = 0.5  # of what arrived, when it leaves in many small payments
 
 
 @dataclass
@@ -37,14 +38,20 @@ class Holding:
 
 @dataclass
 class Trace:
+    thefts: set[str] = field(default_factory=set)  # the transfers that left the victim
+    victims: set[str] = field(default_factory=set)  # money that comes back to them is not stolen any more
     flows: list[Flow] = field(default_factory=list)
     holdings: dict[str, Holding] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
         """What was taken from the victim."""
-        sources = {f.to_account for f in self.flows}
-        return sum(f.stolen for f in self.flows if f.from_account not in sources)
+        return sum(f.stolen for f in self.flows if f.ref in self.thefts)
+
+    @property
+    def returned(self) -> int:
+        """What came back to the victim."""
+        return sum(f.stolen for f in self.flows if f.to_account in self.victims and f.ref not in self.thefts)
 
     @property
     def cashed(self) -> int:
@@ -56,7 +63,7 @@ class Trace:
         if flow.from_account in self.holdings:
             sender = self.holdings[flow.from_account]
             sender.left = max(0, sender.left - flow.stolen)
-        if flow.to_account == CASH:
+        if flow.to_account == CASH or flow.to_account in self.victims:
             return
         holding = self.holdings.setdefault(flow.to_account, Holding())
         holding.arrived += flow.stolen
@@ -65,17 +72,33 @@ class Trace:
         holding.first_at = min(filter(None, (holding.first_at, flow.at)))
 
 
+def origins(flows: list[tuple[str, str, str]], victims: set[str]) -> dict[str, set[str]]:
+    """For each account, the stolen payments whose money reached it. Flows are (ref, from, to)."""
+    found: dict[str, set[str]] = {}
+    changed = True
+    while changed:
+        changed = False
+        for ref, sender, receiver in flows:
+            carried = {ref} if sender in victims else found.get(sender, set())
+            if not carried <= found.setdefault(receiver, set()):
+                found[receiver] |= carried
+                changed = True
+    return found
+
+
 def outgoing_flows(account: Account, arrivals: list[Flow], frozen: int = 0) -> list[Flow]:
     """Which later payments of this account carried the stolen money on.
 
     A payment carries stolen money when it is large next to what arrived, or larger than what the
     account can have had of its own. Small everyday payments are the owner's own money. Without
     this, a grocer who sold a bag of rice to a criminal would be treated as part of the theft.
+    Many small payments that together move much of the money count as well: that is how it is hidden.
     What we hold `frozen` in the account can't have left it.
     """
     stolen_refs = {flow.ref for flow in arrivals}
     amounts = {flow.ref: flow.stolen for flow in arrivals}
     can_leave = max(0, sum(amounts.values()) - frozen)
+    split_up = _leaves_in_small_parts(account, stolen_refs, sum(amounts.values()))
     left, arrived, flows = 0, 0, []
     for payment in account.payments:
         if payment.ref in stolen_refs:
@@ -84,7 +107,7 @@ def outgoing_flows(account: Account, arrivals: list[Flow], frozen: int = 0) -> l
             continue
         if payment.incoming or min(left, can_leave) <= 0:
             continue
-        if payment.amount < CARRIES_SHARE * arrived:
+        if payment.amount < CARRIES_SHARE * arrived and not split_up:
             continue
         stolen = min(payment.amount, left, can_leave)
         left -= stolen
@@ -100,6 +123,14 @@ def outgoing_flows(account: Account, arrivals: list[Flow], frozen: int = 0) -> l
             )
         )
     return flows
+
+
+def _leaves_in_small_parts(account: Account, stolen_refs: set[str], total: int) -> bool:
+    first = min((p.at for p in account.payments if p.ref in stolen_refs), default=None)
+    if first is None:
+        return False
+    small = [p.amount for p in account.payments if not p.incoming and p.at >= first and p.amount < CARRIES_SHARE * total]
+    return sum(small) >= SMALL_PARTS_SHARE * total
 
 
 def theft_flow(victim: str, payment: Payment) -> Flow:

@@ -65,6 +65,9 @@ class AnswerReading(BaseModel):
     file_amount: int | None = Field(None, description="The amount shown in the file")
     file_transfer_ids: list[str] = Field(default_factory=list)
     file_victim: str | None = Field(None, description="The victim or account holder named in the file")
+    file_victim_is_customer: Literal["YES", "NO", "UNCLEAR"] = Field(
+        "UNCLEAR", description="Is the victim named in the file the customer? Spelling and script may differ. NO for another person"
+    )
     summary: str = Field(description="What it says, in one or two English sentences")
     gives_orders: bool = False
 
@@ -88,8 +91,10 @@ async def read_message(purpose: Purpose, text: str, customer: dict, bank: str, p
     return await ask(purpose, CLAIM_ONLY, content, MessageReading, pdfs)
 
 
-async def read_answer(purpose: Purpose, asked: str, text: str, pdfs: list[bytes]) -> AnswerReading:
-    content = f"The caller was asked for {asked}. Attached files: {len(pdfs)}.\n\n<answer>\n{text}\n</answer>"
+async def read_answer(purpose: Purpose, asked: str, text: str, pdfs: list[bytes], customer: str) -> AnswerReading:
+    content = (
+        f"The customer is {customer}. The caller was asked for {asked}. Attached files: {len(pdfs)}.\n\n<answer>\n{text}\n</answer>"
+    )
     return await ask(purpose, CLAIM_ONLY, content, AnswerReading, pdfs)
 
 
@@ -98,7 +103,7 @@ async def check_statement(purpose: Purpose, statement: str, records: str) -> Sta
         "You compare what a bank customer says about the source of a frozen payment with the bank's records. "
         "The records are facts and the statement is only a claim. Different spellings of one name match. "
         "Be strict: a payer with another name does not match, and a salary needs earlier payments from that "
-        "employer. Say UNCLEAR when the records cannot tell."
+        "employer. Never guess a person's gender or family from a name. Say UNCLEAR when the records cannot tell."
     )
     content = f"<records>\n{records}\n</records>\n\n<statement>\n{statement}\n</statement>"
     return await ask(purpose, instructions, content, StatementCheck)

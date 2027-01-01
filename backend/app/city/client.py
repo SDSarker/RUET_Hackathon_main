@@ -14,6 +14,9 @@ log = logging.getLogger(__name__)
 REQUESTS_PER_SECOND = 9  # the city allows 10; one is kept spare for clock differences
 
 
+PATIENCE = 20  # seconds of SLOW_DOWN before the caller should do something else
+
+
 class CityError(Exception):
     """The city answered with an error. `code` is its fixed error code."""
 
@@ -65,6 +68,7 @@ class CityClient:
         """One request. Waits for its turn, and repeats only when the city says SLOW_DOWN."""
         # Actions stop money, and files prove a theft. Looking around can wait for them.
         urgent = method != "GET" or "/files/" in path
+        give_up = asyncio.get_running_loop().time() + PATIENCE
         while True:
             await self._limits[run].wait(urgent)
             try:
@@ -72,6 +76,8 @@ class CityClient:
             except httpx.TransportError as error:
                 raise CityUnreachable(str(error) or type(error).__name__) from error
             if response.status_code == 429:
+                if asyncio.get_running_loop().time() > give_up:
+                    raise CityUnreachable("The city kept saying SLOW_DOWN")
                 await asyncio.sleep(0.3)
                 continue
             if response.is_success:

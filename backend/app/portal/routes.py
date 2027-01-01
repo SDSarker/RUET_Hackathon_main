@@ -155,6 +155,7 @@ async def my_documents(user: Officer) -> list[dict]:
 @staff.get("/overview")
 async def overview(user: Admin) -> dict:
     return {
+        "documents": (await db.row("SELECT count(*) AS n FROM documents"))["n"],
         "runs": await db.rows(
             """SELECT r.id, r.run_id, r.status, r.created_at, r.seconds_per_minute,
                  (SELECT count(*) FROM messages m WHERE m.run_pk = r.id) AS messages,

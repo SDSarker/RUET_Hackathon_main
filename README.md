@@ -18,7 +18,7 @@ flowchart LR
   Worker --> Desk[Front desk<br/>new case, old case or answer]
   Desk --> Theft[Theft case]
   Desk --> Release[Release case]
-  Theft --> Trace[Trace the money] --> Score[Score each account] --> Freeze[Freeze and guard]
+  Theft --> Trace[Trace the money] --> Score[Score each account] --> Freeze[Freeze and confirm]
   Worker -. reads and writes language .-> LLM[Gemini]
   Rules[Rules in force] --> Freeze
   Theft & Release -- actions --> City
@@ -44,7 +44,7 @@ The first start reads the banks' 97 documents once, which takes about a minute. 
 |---|---|
 | Stop | `docker compose stop` |
 | Restart | `docker compose restart service` |
-| Status | `docker compose ps` |
+| Status | `docker compose ps`, or open `/health`: it answers 503 until every document in the city's list is read |
 | Logs (phone numbers are hidden) | `docker compose logs -f service` |
 
 Restarting during a run is safe. Cases, actions and events are in the database, and the service reads the events that it missed from the city's inbox.
@@ -58,20 +58,26 @@ cd backend && uv sync && uv run uvicorn app.main:app --port 8000
 cd frontend && pnpm install && pnpm dev
 ```
 
-Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, and `cd frontend && pnpm build`.
+Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, and `cd frontend && pnpm build && pnpm test`.
+
+The tests about restarts, lost answers and privacy need a database of their own, which they empty: set `TEST_DATABASE_URL` to a spare PostgreSQL database. Without it they are skipped.
 
 ## What happens when something fails
 
 | Problem | What the service does |
 |---|---|
-| The same event comes twice | Each event is stored once, by run and number |
+| The same event comes twice | Each event is stored once, by run and number. A late event of an older run with the same id goes to that run. If that is unclear, the inbox of the newest run decides |
+| Events arrive late or in the wrong order | The state of a freeze is always read from the city, never taken from the order of events. The inbox is compared every minute, for each run on its own, and again after the run has ended |
 | A bank is down (503) | The request did not happen, so it is sent again with the same key |
 | A bank gives no answer (504) | It may have worked. We look for the action and ask the banks which requests they received, and only then send it again |
-| Several people report one theft | They join one case. A relative is told only that the report arrived |
+| Several people report one theft | They join one case when the records show the same payment, or the same victim and amount and no other payment that fits. So the same amount lost twice makes two cases. A relative is told only that the report arrived. Once the owner writes, questions and the result go to the owner, and only the owner's answers are evidence |
 | We restart during a run | Open cases continue, and missed events are read from the inbox |
-| A bank changes its rule | The new document is read at once, and freezes under review are confirmed again. Cases with frozen money stay open until the end of the night for this reason |
+| A bank changes its rule | The old rule stops counting at once. The new document is read, and freezes under review are confirmed again, in closed cases too. Until it is read, no request cites it |
+| A bank accepts a release but the freeze stays | The case waits. It is `RELEASED` only when the city shows the freeze as released, and otherwise says that the bank has not confirmed it |
 | A temporary freeze ends | It is renewed early, until the police report is there |
-| Gemini fails | One more try, then a smaller model, then simple rules. The case says that it is unsure |
+| Gemini fails | One more try, then a smaller model, then simple rules. The case says that it is unsure. Money is never released without a checked statement |
+| A reply does not get through | It is not recorded as sent, and is tried again |
+| The answer to closing a case gets lost | What we send is stored first. Exactly the same is sent again, so our record and the city's agree |
 
 ## The code
 
@@ -87,13 +93,13 @@ Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, 
 
 ## Cost of the language model
 
-Each call stores its tokens and price. The admin panel shows the total and the cost of each case, which is about one US cent. Preparing all bank documents costs about 0.60 USD, once.
+Each call stores its tokens and price. The admin panel shows the total and the cost of each case, which is about one to two US cents. Preparing all bank documents costs about 0.60 USD, once.
 
 ## Optional tasks
 
 | Task | How to check it |
 |---|---|
-| Linked cases | Open a case whose suspicious account also received another victim's money. "Linked cases" is on the right |
+| Linked cases | Open a case whose suspicious account also received another victim's money. "Linked cases" is on the right. A second case of the same victim is not shown there |
 | Money map | Open any theft case. The map shows each step and what was frozen |
-| Officers' corrections | In the bank portal, open a case and choose "This decision is wrong" at an account of your bank. A later case with a similar account uses the correction, and shows it in its steps |
+| Officers' corrections | In the bank portal, open a case and choose "This decision is wrong" at an account of your bank. A later case with a similar account uses the correction. Its steps name the correction, the case it came from, and the score before and after |
 | Private logs | `docker compose logs service` contains no phone number. [`privacy.py`](backend/app/privacy.py) hides them in every line |
