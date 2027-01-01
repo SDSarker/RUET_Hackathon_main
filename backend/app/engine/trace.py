@@ -65,27 +65,30 @@ class Trace:
         holding.first_at = min(filter(None, (holding.first_at, flow.at)))
 
 
-def outgoing_flows(account: Account, arrivals: list[Flow]) -> list[Flow]:
+def outgoing_flows(account: Account, arrivals: list[Flow], frozen: int = 0) -> list[Flow]:
     """Which later payments of this account carried the stolen money on.
 
     A payment carries stolen money when it is large next to what arrived, or larger than what the
     account can have had of its own. Small everyday payments are the owner's own money. Without
     this, a grocer who sold a bag of rice to a criminal would be treated as part of the theft.
+    What we hold `frozen` in the account can't have left it.
     """
     stolen_refs = {flow.ref for flow in arrivals}
     amounts = {flow.ref: flow.stolen for flow in arrivals}
+    can_leave = max(0, sum(amounts.values()) - frozen)
     left, arrived, flows = 0, 0, []
     for payment in account.payments:
         if payment.ref in stolen_refs:
             left += amounts[payment.ref]
             arrived += amounts[payment.ref]
             continue
-        if payment.incoming or left <= 0:
+        if payment.incoming or min(left, can_leave) <= 0:
             continue
         if payment.amount < CARRIES_SHARE * arrived:
             continue
-        stolen = min(payment.amount, left)
+        stolen = min(payment.amount, left, can_leave)
         left -= stolen
+        can_leave -= stolen
         flows.append(
             Flow(
                 ref=payment.ref,

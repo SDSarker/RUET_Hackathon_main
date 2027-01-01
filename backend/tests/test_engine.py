@@ -50,3 +50,11 @@ def test_payments_before_the_theft_are_not_stolen_money():
     earlier = payment("TX-0", 9_000, "CASH", minutes_ago=60, incoming=False)
     holder = account(payments=[earlier])
     assert outgoing_flows(holder, [theft_flow("BC-1", payment("TX-1", 40_000, holder.id, incoming=False))]) == []
+
+
+def test_frozen_money_can_not_leave():
+    spent = payment("TX-2", 30_000, "CASH", minutes_ago=5, incoming=False)
+    holder = account(payments=[payment("TX-1", 40_000, "BC-1"), spent])
+    arrival = theft_flow("BC-1", payment("TX-1", 40_000, holder.id, incoming=False))
+    assert outgoing_flows(holder, [arrival], frozen=40_000) == []
+    assert outgoing_flows(holder, [arrival], frozen=25_000)[0].stolen == 15_000

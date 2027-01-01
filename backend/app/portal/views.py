@@ -41,10 +41,13 @@ async def case_list(user: User, run: int | None, limit: int = 200) -> list[dict]
                      AND f.kind = 'TEMPORARY') AS freeze_ends,
                   EXISTS (SELECT 1 FROM freezes f WHERE f.case_pk = c.id AND f.status = 'UNDER_REVIEW') AS under_review,
                   c.state->'notes' ? 'guard' AS on_guard,
+                  ARRAY(SELECT account_id FROM case_accounts a WHERE a.case_pk = c.id AND a.bank = %s
+                     AND a.role <> 'VICTIM' ORDER BY stolen_in DESC) AS own_accounts,
                   coalesce((SELECT sum(cost_usd) FROM llm_calls l WHERE l.case_pk = c.id), 0)::float AS cost_usd
            FROM cases c JOIN runs r ON r.id = c.run_pk
            WHERE (%s::text IS NULL OR %s = ANY(c.banks)) AND (%s::bigint IS NULL OR c.run_pk = %s)
            ORDER BY c.id DESC LIMIT %s""",
+        user.bank,
         user.bank,
         user.bank,
         run,
@@ -55,9 +58,11 @@ async def case_list(user: User, run: int | None, limit: int = 200) -> list[dict]
 
 
 def _shape_listed(case: dict, bank: str | None) -> dict:
-    home = case.pop("home_bank")
+    home, own = case.pop("home_bank"), case.pop("own_accounts")
     if bank and home != bank:
-        case["title"] = "Stolen money traced to your bank" if case["kind"] == "THEFT" else "Release request"
+        case["title"] = (
+            f"Stolen money traced to {' and '.join(own) or 'your bank'}" if case["kind"] == "THEFT" else "Release request"
+        )
         case["unsure"] = [u for u in map(lambda t: mask_text(t, bank), case["unsure"]) if "••" not in u]
     else:
         case["unsure"] = [mask_text(u, bank) for u in case["unsure"]]

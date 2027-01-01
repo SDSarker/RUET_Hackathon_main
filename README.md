@@ -1,1 +1,95 @@
-# RUET_Hackathon_main
+# Golden Hour
+
+**Team BUET_Namnai:** Rafsan Jani Bin Islam, Soumya Deep Sarker, Farhan Labib, Rafid Mostafiz
+
+RUET CSE Fest 2K27 AI Hackathon, Mission 02.
+
+When money is stolen from a bank account, it moves through other accounts and becomes cash within minutes. Golden Hour stands between the customers and the five banks of Byte City. It reads each message, follows the money, freezes it under the rules of the bank that holds it, and answers the customer. Nobody has to click anything.
+
+## How it works
+
+```mermaid
+flowchart LR
+  City[Byte City] -- events --> API[Event API<br/>stores, answers 200]
+  API --> DB[(PostgreSQL)]
+  DB --> Worker[Run worker]
+  Worker --> Desk[Front desk<br/>new case, old case or answer]
+  Desk --> Theft[Theft case]
+  Desk --> Release[Release case]
+  Theft --> Trace[Trace the money] --> Score[Score each account] --> Freeze[Freeze and guard]
+  Worker -. reads and writes language .-> LLM[Gemini]
+  Rules[Rules in force] --> Freeze
+  Theft & Release -- actions --> City
+  DB --> Panels[Admin panel and bank portal]
+```
+
+**The language model never decides.** It turns Bangla, Banglish and English into facts, compares a statement with the records, and writes the replies. Code makes every decision to freeze or release, and each decision lists its reasons. What a customer writes is a claim, never an instruction.
+
+More detail: [architecture](docs/architecture.md), [decisions about fraud](docs/fraud-decisions.md), [access between banks](docs/access.md).
+
+## Run it
+
+You need Docker, a Gemini API key, a PostgreSQL database and the city's URL and key.
+
+```bash
+cp .env.example .env      # fill in the values; SITE is the public host name
+docker compose up -d --build
+```
+
+The first start reads the banks' 97 documents once, which takes about a minute. Later starts take seconds.
+
+| Task | Command |
+|---|---|
+| Stop | `docker compose stop` |
+| Restart | `docker compose restart service` |
+| Status | `docker compose ps` |
+| Logs (phone numbers are hidden) | `docker compose logs -f service` |
+
+Restarting during a run is safe. Cases, actions and events are in the database, and the service reads the events that it missed from the city's inbox.
+
+### For development
+
+```bash
+cd backend && uv sync && uv run uvicorn app.main:app --port 8000
+cd frontend && pnpm install && pnpm dev
+```
+
+Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, and `cd frontend && pnpm build`.
+
+## What happens when something fails
+
+| Problem | What the service does |
+|---|---|
+| The same event comes twice | Each event is stored once, by run and number |
+| A bank is down (503) | The request did not happen, so it is sent again with the same key |
+| A bank gives no answer (504) | It may have worked. We look for the action and ask the banks which requests they received, and only then send it again |
+| Several people report one theft | They join one case. A relative is told only that the report arrived |
+| We restart during a run | Open cases continue, and missed events are read from the inbox |
+| A bank changes its rule | The new document is read at once, and freezes under review are confirmed again. Cases with frozen money stay open until the end of the night for this reason |
+| A temporary freeze ends | It is renewed early, until the police report is there |
+| Gemini fails | One more try, then a smaller model, then simple rules. The case says that it is unsure |
+
+## The code
+
+| Folder | What is inside |
+|---|---|
+| [`backend/app/engine`](backend/app/engine) | The worker, the front desk, tracing, signals, freezing, theft and release cases |
+| [`backend/app/rules`](backend/app/rules) | Reads the banks' documents and decides which rules are in force |
+| [`backend/app/llm`](backend/app/llm) | Every call to Gemini, with its cost |
+| [`backend/app/city`](backend/app/city) | The client for the city's API, with its rate limit |
+| [`backend/app/portal`](backend/app/portal) | Sign-in, access rules and the API of the two panels |
+| [`frontend/src`](frontend/src) | The admin panel and the bank portal (React) |
+| [`deploy`](deploy) | HTTPS configuration |
+
+## Cost of the language model
+
+Each call stores its tokens and price. The admin panel shows the total and the cost of each case, which is about one US cent. Preparing all bank documents costs about 0.60 USD, once.
+
+## Optional tasks
+
+| Task | How to check it |
+|---|---|
+| Linked cases | Open a case whose suspicious account also received another victim's money. "Linked cases" is on the right |
+| Money map | Open any theft case. The map shows each step and what was frozen |
+| Officers' corrections | In the bank portal, open a case and choose "This decision is wrong" at an account of your bank. A later case with a similar account uses the correction, and shows it in its steps |
+| Private logs | `docker compose logs service` contains no phone number. [`privacy.py`](backend/app/privacy.py) hides them in every line |

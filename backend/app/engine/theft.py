@@ -229,7 +229,10 @@ async def follow(case: CaseFile, thefts: list[tuple[str, Payment]]) -> tuple[Tra
     when everything before it is known. Each pass works that out again from the flows found so far.
     """
     start = {p.ref: theft_flow(victim, p) for victim, p in thefts}
-    flows, accounts = start, {}
+    flows, accounts, frozen = start, {}, {}
+    for held in await case.freezes():
+        if held["status"] in HOLDING:
+            frozen[held["account_id"]] = frozen.get(held["account_id"], 0) + held["amount"]
     for _ in range(MAX_STEPS):
         arrivals: dict[str, list[Flow]] = {}
         for flow in flows.values():
@@ -239,7 +242,7 @@ async def follow(case: CaseFile, thefts: list[tuple[str, Payment]]) -> tuple[Tra
             account = await _account_on_trail(case, accounts, target)
             # An honest shop's payments are its own trade, so the trail ends there.
             if account and not all(_is_shop(account, flow, case.run.now()) for flow in arrived):
-                found |= {f.ref: f for f in outgoing_flows(account, arrived) if f.ref not in start}
+                found |= {f.ref: f for f in outgoing_flows(account, arrived, frozen.get(target, 0)) if f.ref not in start}
         if found == flows:
             break
         flows = found
