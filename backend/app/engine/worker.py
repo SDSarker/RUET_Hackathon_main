@@ -12,7 +12,7 @@ from app import db
 from app.city.client import CityClient, CityError, CityUnreachable
 from app.config import settings
 from app.engine import release, theft
-from app.engine.casefile import Answer, CaseFile
+from app.engine.casefile import HOLDING, Answer, CaseFile
 from app.engine.intake import TRANSFER_ID, FrontDesk, download_all, same_person
 from app.engine.run import Run
 from app.engine.signals import taka
@@ -118,15 +118,29 @@ class RunWorker:
             except (CityUnreachable, TooEarly, OperationalError) as problem:
                 # The city or our database is away, which will pass. The event stays unhandled, and the next look takes it again.
                 log.warning("Event %s (%s) waits: %s", event["n"], event["kind"], problem)
+                await self._waits(event, problem)
                 return
             except Exception as problem:
                 if isinstance(problem, CityError) and problem.status >= 500 and attempt == TRIES - 1:
                     log.warning("Event %s (%s) waits for the city: %s", event["n"], event["kind"], problem)
+                    await self._waits(event, problem)
                     return
                 error = f"{type(problem).__name__}: {problem}"[:500]
                 log.exception("Event %s (%s) failed, try %s", event["n"], event["kind"], attempt + 1)
                 await asyncio.sleep(2**attempt)
-        await db.run("UPDATE events SET handled_at = now(), error = %s WHERE run_pk = %s AND n = %s", error, self.pk, event["n"])
+        await db.run(
+            "UPDATE events SET handled_at = now(), error = %s, waits_for = NULL WHERE run_pk = %s AND n = %s",
+            error, self.pk, event["n"],
+        )  # fmt: skip
+
+    async def _waits(self, event: dict, problem: Exception) -> None:
+        """Keep for the admin why an event isn't handled yet. In our own words: an error text can hold anything."""
+        if isinstance(problem, OperationalError):
+            return  # the database itself is away, so nothing can be written now
+        why = "An earlier event or answer has to come first" if isinstance(problem, TooEarly) else "The city can't be reached"
+        if isinstance(problem, CityError):
+            why = f"The city answers with an error ({problem.status} {problem.code})"
+        await db.run("UPDATE events SET waits_for = %s WHERE run_pk = %s AND n = %s", why, self.pk, event["n"])
 
     async def _on_bank_joined(self, event: dict) -> None:
         try:
@@ -194,6 +208,10 @@ class RunWorker:
             await self._use_answer(case, event["info"], event | {"status": "AVAILABLE"}, event["message_id"])
             if case.status != "OPEN":
                 why = "The case was closed by then. It is kept here, and it did not change the decision"
+                held = [f["freeze_id"] for f in await case.freezes() if f["status"] in HOLDING]
+                if held:
+                    why += f". Still frozen: {', '.join(held)}. The city takes no new release in a closed case, "
+                    why += "so the account's owner has to ask for it"
                 await case.tell("DECISION", f"{event['info'].replace('_', ' ').capitalize()} came too late", why,
                                 evidence=[event["evidence_id"]])  # fmt: skip
             await self._look(case)

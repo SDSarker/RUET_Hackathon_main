@@ -14,7 +14,7 @@ export type Step = {
 };
 export type CaseAccount = {
   key: string; account_id: string; bank: string; role: string; stolen_in: number; stolen_left: number; score: number | null;
-  signals: Signal[]; own: boolean; corrected_to: string | null; correction: string | null;
+  signals: Signal[]; own: boolean; corrected_to: string | null; correction: string | null; correction_points: { name: string; was: number; points: number }[] | null;
 };
 export type Flow = {
   ref: string; from_account: string; to_account: string; from_key: string; to_key: string; from_bank: string; to_bank: string; amount: number;
@@ -33,7 +33,7 @@ export type Activity = {
 };
 export type LiveRun = { id: number; run_id: string; now: string | null; starts_at: string; ends_at: string | null; seconds_per_minute: number };
 export type Board = {
-  run: LiveRun | null; cases: (ListedCase & { activity: Activity })[];
+  run: LiveRun; cases: (ListedCase & { activity: Activity })[];
   arriving: { id: string; bank: string; at: string; text: string; customer: string; kind: string | null; thinking: Activity["thinking"] }[];
 };
 export type Terms = {
@@ -93,13 +93,19 @@ export function useLive<T>(path: string, everySeconds = 5) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<ApiError>();
   const current = useRef(path);
+  const asked = useRef(0), shown = useRef(0);
   current.current = path;
   const reload = useCallback(async () => {
+    const turn = ++asked.current;
+    // An answer that comes after a newer one, or after another page was opened, is old and is not shown.
+    const isOld = () => current.current !== path || turn < shown.current;
     try {
       const fresh = await api<T>(path);
-      if (current.current === path) { setData(fresh); setError(undefined); }
+      if (isOld()) return;
+      shown.current = turn; setData(fresh); setError(undefined);
     } catch (problem) {
-      if (current.current !== path) return;
+      if (isOld()) return;
+      shown.current = turn;
       setError(problem as ApiError);
       if ([401, 403].includes((problem as ApiError).status)) setData(undefined);  // no longer allowed to see it
     }

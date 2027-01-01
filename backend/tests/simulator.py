@@ -39,6 +39,7 @@ class FakeCity:
         self.cases: dict[str, dict] = {}
         self.replies: dict[str, str] = {}
         self.answers: dict[str, AnswerReading] = {}  # what a caller can say, by the value we ask for
+        self.later: set[str] = set()  # values that a caller promises to send later
         self.reject: dict[str, str] = {}  # type of action -> the bank's reason
         self.temporary: set[str] = set()  # documents that only allow a temporary freeze
         self.broken: dict[str, Exception] = {}  # name of a call, or type of an action -> its failure
@@ -56,9 +57,7 @@ class FakeCity:
 
     def pay(self, source: str, target: str, amount: int, at: datetime, memo="") -> str:
         ref = f"TX-{next(self._numbers):07}"
-        self.transfers.append(
-            {"ref": ref, "from": source, "to": target, "amount": amount, "at": at, "memo": memo, "done": False}
-        )
+        self.transfers.append({"ref": ref, "from": source, "to": target, "amount": amount, "at": at, "memo": memo, "done": False})
         self.move_money()
         return ref
 
@@ -176,6 +175,8 @@ class FakeCity:
         if kind in self.reject:
             return {"status": "REJECTED", "reason": self.reject[kind]}
         if kind == "ASK_CALLER":
+            if request["info"] in self.later:
+                return {"status": "LATER"}
             if request["info"] not in self.answers:
                 return {"status": "NONE"}
             return {"status": "AVAILABLE", "evidence_id": f"ST-{next(self._numbers)}", "text": request["info"], "attachments": []}

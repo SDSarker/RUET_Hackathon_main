@@ -31,13 +31,11 @@ export function Challenge({ account, caseId, frozen, onSaved, onCancel }:
   const send = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const words = String(new FormData(event.currentTarget).get("reason")).trim();
-    // The new weights also go into the reason, so they are on record next to the officer's words.
-    const weights = changed.map((s) => `${s.name} ${signed(s.points)} to ${signed(points[s.name])}`).join(", ");
     setBusy(true);
     try {
       await api(`/bank/cases/${caseId}/corrections`, "POST", {
         account_id: account.account_id, should_be: now.suspect ? "SUSPECT" : "INNOCENT",
-        reason: `${words} (weights: ${weights})`.slice(0, 500),
+        reason: words,
         points: account.signals.map((s) => ({ name: s.name, was: s.points, points: points[s.name] })),
       });
       onSaved();
@@ -66,7 +64,7 @@ export function Challenge({ account, caseId, frozen, onSaved, onCancel }:
         <textarea name="reason" rows={3} minLength={5} maxLength={280} required /></label>
       <p className="hint">{!flipped
         ? `Change the points until the result is ${wasSuspect ? "no longer a freeze" : "a freeze"}. Until then you agree with the AI.`
-        : `${frozen > 0 && !now.suspect ? "This case keeps its decision and its freeze. " : ""}Later decisions about similar accounts use your correction and show it.`}</p>
+        : `${frozen > 0 && !now.suspect ? "This case keeps its decision and its freeze. " : ""}Your points are kept on record. In later cases about this account or a similar one, your verdict moves the score by a fixed step, and the case says so.`}</p>
       {error && <p className="error" role="alert">{error}</p>}
       <button disabled={busy || !flipped}>Send challenge</button>
       <button type="button" className="quiet" onClick={onCancel}>Cancel</button>

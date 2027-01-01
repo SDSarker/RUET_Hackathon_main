@@ -85,15 +85,18 @@ export function CityClock({ run }: { run: LiveRun }) {
 
 /** Everything the service works on right now. Refreshes every two seconds. */
 export function LiveBoard({ base }: { base: "/admin" | "/bank" }) {
-  const { data } = useLive<Board>(`${base}/live`, 2);
+  const { data } = useLive<Board[]>(`${base}/live`, 2);
   if (!data) return null;
-  const { run, arriving, cases } = data;
-  if (!run) {
+  if (!data.length) {
     return <section className="board idle"><h2>Nothing is running now</h2>
       <p>When Byte City starts a run, new messages and cases show here by themselves.</p></section>;
   }
+  return <>{data.map((board) => <RunBoard key={board.run.id} board={board} base={base} />)}</>;
+}
+
+function RunBoard({ board: { run, arriving, cases }, base }: { board: Board; base: "/admin" | "/bank" }) {
   return (
-    <section className="board" aria-label="Happening now">
+    <section className="board" aria-label={`Happening now in ${run.run_id}`}>
       <header>
         <CityClock run={run} />
         <div><h2>Happening now in {run.run_id}</h2>

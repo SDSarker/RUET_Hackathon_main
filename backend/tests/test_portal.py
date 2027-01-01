@@ -142,11 +142,52 @@ async def test_the_live_board_shows_a_question_only_to_the_customers_bank(night,
         answer = await (await signed_up(browser, bank)).get("/api/bank/live")
         assert answer.status_code == 200
         seen[bank] = answer
-    [home], [other] = seen["BCB"].json()["cases"], seen["NEON"].json()["cases"]
+    [home], [other] = seen["BCB"].json()[0]["cases"], seen["NEON"].json()[0]["cases"]
     assert home["activity"]["stage"] == other["activity"]["stage"] == "FROZEN"
     assert "HOW_IT_HAPPENED" in [w["info"] for w in home["activity"]["waiting"]]
     assert "HOW_IT_HAPPENED" not in seen["NEON"].text and "Asha" not in seen["NEON"].text and "BC-1" not in seen["NEON"].text
-    assert seen["OHB"].json()["cases"] == [] and seen["OHB"].json()["arriving"] == []
+    [nothing] = seen["OHB"].json()
+    assert nothing["cases"] == [] and nothing["arriving"] == []
+
+
+async def test_work_of_an_older_run_shows_while_a_newer_run_has_none(night, browser):
+    await theft_from_bcb_to_neon(night)
+    await db.run("UPDATE cases SET status = 'OPEN'")
+    await db.run("UPDATE runs SET status = 'RUNNING', clock_started = now()")
+    await db.run(
+        """INSERT INTO runs (city_url, run_id, fingerprint, status, starts_at, ends_at, seconds_per_minute, clock_started)
+           SELECT city_url, 'R-2', 'another', status, starts_at, ends_at, seconds_per_minute, clock_started FROM runs"""
+    )
+    found = (await (await signed_up(browser, "NEON")).get("/api/bank/live")).json()
+    assert [(b["run"]["run_id"], len(b["cases"])) for b in found] == [("R-2", 0), ("R-1", 1)]
+
+
+@pytest.mark.parametrize("status", ["RELEASED", "LAPSED"])
+async def test_a_case_whose_freeze_ended_does_not_look_frozen(night, browser, status):
+    await theft_from_bcb_to_neon(night)
+    await db.run("UPDATE cases SET status = 'OPEN'")
+    await db.run("UPDATE runs SET status = 'RUNNING', clock_started = now()")
+    await db.run("UPDATE freezes SET status = %s", status)
+    [board] = (await (await signed_up(browser, "NEON")).get("/api/bank/live")).json()
+    assert board["cases"][0]["frozen"] == 0 and board["cases"][0]["activity"]["stage"] == "JUDGED"
+
+
+async def test_a_challenge_keeps_the_points_and_refuses_ones_that_do_not_fit(night, browser):
+    await theft_from_bcb_to_neon(night)
+    client = await signed_up(browser, "NEON")
+    signs = next(a for a in (await client.get("/api/bank/cases/1")).json()["accounts"] if a["account_id"] == "NB-1")["signals"]
+    points = [{"name": s["name"], "was": s["points"], "points": 0} for s in signs]
+    form = {"account_id": "NB-1", "should_be": "INNOCENT", "reason": "I know this customer"}
+
+    async def send(changed: list[dict]) -> int:
+        return (await client.post("/api/bank/cases/1/corrections", json=form | {"points": changed})).status_code
+
+    assert await send([points[0] | {"was": 9}, *points[1:]]) == 409  # the officer looked at older signs
+    assert await send([points[0] | {"name": "INVENTED"}, *points[1:]]) == 409
+    assert await send([points[0] | {"points": 99}, *points[1:]]) == 422
+    assert await send(points) == 201
+    kept = await db.row("SELECT reason, points FROM corrections")
+    assert kept == {"reason": "I know this customer", "points": points}
 
 
 async def test_every_bank_on_a_case_sees_the_rules_but_only_its_own_documents_in_full(night, browser):

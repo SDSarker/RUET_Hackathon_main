@@ -224,7 +224,7 @@ async def _trail(case_pk: int, bank: str | None) -> dict[str, list[dict]]:
     """
     async with db.snapshot() as connection:
         accounts, flows, freezes = [await (await connection.execute(query, (case_pk,))).fetchall() for query in (
-            """SELECT a.*, k.should_be AS corrected_to, k.reason AS correction FROM case_accounts a
+            """SELECT a.*, k.should_be AS corrected_to, k.reason AS correction, k.points AS correction_points FROM case_accounts a
                LEFT JOIN corrections k USING (case_pk, account_id) WHERE a.case_pk = %s ORDER BY stolen_in DESC""",
             "SELECT * FROM case_flows WHERE case_pk = %s ORDER BY at, ref",
             "SELECT * FROM freezes WHERE case_pk = %s ORDER BY at",
@@ -244,7 +244,7 @@ def shape_account(account: dict, bank: str | None) -> dict:
     account["own"] = bank is None or account["bank"] == bank
     if not account["own"]:
         account |= {"signals": [], "score": None, "role": "VICTIM" if account["role"] == "VICTIM" else "INVOLVED",
-                    "corrected_to": None, "correction": None}  # fmt: skip
+                    "corrected_to": None, "correction": None, "correction_points": None}  # fmt: skip
     return account | {"account_id": mask_account(account["account_id"], bank)}
 
 

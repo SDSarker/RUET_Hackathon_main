@@ -29,11 +29,15 @@ def city_now(run: dict) -> datetime | None:
     return (min(now, run["ends_at"]) if run["ends_at"] else now).astimezone(DHAKA)
 
 
-async def board(user: User) -> dict:
-    """The running run, messages without a case yet, and every open case with its present step."""
-    run = await db.row(f"SELECT {RUN_FIELDS} FROM runs WHERE status = 'RUNNING' ORDER BY id DESC LIMIT 1")
-    if not run:
-        return {"run": None, "arriving": [], "cases": []}
+async def boards(user: User) -> list[dict]:
+    """Every running run, the newest first. Up to two run at once. A bank sees in each only its own part."""
+    return [
+        await _board(user, r) for r in await db.rows(f"SELECT {RUN_FIELDS} FROM runs WHERE status = 'RUNNING' ORDER BY id DESC")
+    ]
+
+
+async def _board(user: User, run: dict) -> dict:
+    """Messages without a case yet, and every open case with its present step."""
     now = city_now(run)
     arriving = await db.rows(
         """SELECT id, bank, at, payload->>'text' AS text, payload->'customer'->>'name' AS customer,
@@ -86,7 +90,7 @@ async def activity(cases: list[int], bank: str | None, home: set[int]) -> dict[i
         """SELECT c.id, c.run_pk, c.status,
                   EXISTS (SELECT 1 FROM case_flows f WHERE f.case_pk = c.id) AS traced,
                   EXISTS (SELECT 1 FROM case_accounts a WHERE a.case_pk = c.id AND a.role <> 'VICTIM') AS judged,
-                  EXISTS (SELECT 1 FROM freezes f WHERE f.case_pk = c.id) AS frozen,
+                  EXISTS (SELECT 1 FROM freezes f WHERE f.case_pk = c.id AND f.status IN ('ACTIVE', 'UNDER_REVIEW')) AS frozen,
                   EXISTS (SELECT 1 FROM steps s WHERE s.case_pk = c.id AND s.kind = 'DECISION') AS decided
            FROM cases c WHERE c.id = ANY(%s)""",
         cases,

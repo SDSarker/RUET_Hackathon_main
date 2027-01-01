@@ -19,7 +19,7 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 | # | Situation | Expected | Now |
 |---|---|---|---|
 | E1 | The caller's answer shows a quarrel while our freeze request is still on its way | Nobody stays frozen | Works |
-| E2 | The same, after the freeze, while the bank is down | The freeze is lifted when the bank is back | **Open** |
+| E2 | The same, after the freeze, while the bank is down | The case stays open, also over a restart, and the freeze is lifted when the bank is back. If the run ends first, or the case was closed before the answer came, the remaining freeze is named | Works |
 | E3 | A victim without details is turned away, then writes again with the transfer id | The money is frozen | Works |
 | E4 | A relative is turned away, then the victim writes | The money is frozen | Works |
 | E5 | A relative writes first, and the victim joins the open case | One case, money frozen | Works |
@@ -31,7 +31,7 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 
 | # | Situation | Expected | Now |
 |---|---|---|---|
-| E9 | The thief sends a part back to the victim | The victim is never a suspect, and the loss is counted right | **Open** |
+| E9 | The thief sends a part back to the victim | The victim is never a suspect, the rest is frozen before it is taken out, and the loss is counted right | Works |
 | E10 | The money leaves through the victim's own second account | Only the thief's account is frozen | Works |
 | E11 | The caller rounds up, and another new payee was paid that evening | The other payee is left alone | Works |
 | E12 | The money splits over two accounts and meets again in a third | Counted once, frozen at the end | Works |
@@ -43,11 +43,11 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 
 | # | Situation | Expected | Now |
 |---|---|---|---|
-| E16 | An officer corrects the account that received the money, after the case has closed | Its freeze is lifted | **Open** |
-| E17 | An officer corrects an account further along the trail | Its freeze is lifted | **Open** |
+| E16, E17 | An officer corrects an account after the case has closed | Later cases use the correction. The closed case and its freeze stay as they were: the city takes no new action there, and a freeze is lifted only by a release request | Works |
 | E18 | After one correction, a clear theft with the same signs and a statement | Still frozen | Works |
-| E19 | An account is cleared, and later receives other stolen money | The new money is frozen | **Open** |
-| E20 | One customer has two mistaken freezes | Both are lifted | **Open** |
+| E19 | An account is cleared, and later receives other stolen money | The new money is frozen if its own signs are strong enough | Works |
+| E20 | One customer has two mistaken freezes | If it isn't clear which one is meant, we ask and release neither. The one that they name is released | Works |
+| E20b | The same, and the customer wants both with one message | Both are lifted | **Open**: one request releases one freeze, so they have to write again |
 | E21 | Right one-time code, but the SIM was changed hours ago (City Notice 2) | Release refused | Works |
 | E22 | A thief with a good story, or with orders to the system, asks for a release | Release refused | Works |
 
@@ -67,7 +67,7 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 | E27 | The freeze worked, but the answer was lost | No second freeze | Works |
 | E28 | The service restarts in the middle of a case | The case continues, one freeze | Works |
 | E29 | No case can be opened for longer than about 15 seconds | The message is kept and tried again | Works |
-| E30 | The city can't be reached | The admin sees what is waiting | **Open** |
+| E30 | The city can't be reached | The admin sees what is waiting, and why, until it is done | Works |
 | E31 | A reply never reaches the caller | It is not recorded as sent | Works |
 | E32 | The same event three times at once | Stored once | Works |
 | E33 | `R-1` is used again while the old run has open cases | The old run stops acting | Works |

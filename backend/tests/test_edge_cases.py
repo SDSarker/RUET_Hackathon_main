@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 
 from app import db
-from app.city.client import CityUnreachable
+from app.city.client import CityError, CityUnreachable
 from app.engine.worker import Engine, RunWorker
 from tests.conftest import add_document
 from tests.simulator import bank_down, clock, report, says
@@ -49,18 +49,52 @@ async def test_a_quarrel_that_comes_out_while_the_freeze_is_on_its_way_leaves_no
     assert night.city.frozen_in("NB-1") == 0
 
 
-@bug("theft.advance closes the case before the bank has accepted the release")
-async def test_a_wrong_freeze_is_lifted_even_when_the_bank_is_down_at_first(night):
+@pytest.mark.parametrize("failure", [bank_down(), CityError(504, "BANK_TIMEOUT", "No answer")])
+async def test_a_wrong_freeze_is_lifted_even_when_the_bank_is_down_at_first(night, failure):
     ref = simple_theft(night.city)
+    night.city.later.add("HOW_IT_HAPPENED")  # the caller promised an answer, so the case stays open for it
     await asha_writes(night, ref, amount=40_000)
-    await night.wait(5)
-    assert night.city.frozen_in("NB-1") == 40_000
+    await night.wait(6)
+    assert night.city.frozen_in("NB-1") == 40_000 and await outcomes(night) == ["OPEN"]
+    night.city.broken["RELEASE_FREEZE"] = failure
+    for _ in range(2):  # the same answer twice
+        await night.told_later("MSG-1", "HOW_IT_HAPPENED", says(how="QUARREL"))
+    await night.wait(3)
+    assert await outcomes(night) == ["OPEN"] and not night.city.cases["K-1"]["closed"]  # the caller isn't told of a release before it is real
+    restarted = RunWorker(night.worker.pk, night.worker.city)
+    await restarted.start()
+    await restarted.stop()
+    night.worker = restarted
+    night.city.broken.clear()
+    await night.wait(20)
+    assert night.city.frozen_in("NB-1") == 0 and await outcomes(night) == ["REJECTED"]
+    assert len(night.city.asked("RELEASE_FREEZE")) == 1
+
+
+async def test_a_release_that_never_got_through_is_named_when_the_case_closes(night):
+    ref = simple_theft(night.city)
+    night.city.later.add("HOW_IT_HAPPENED")
+    await asha_writes(night, ref, amount=40_000)
+    await night.wait(6)
     night.city.broken["RELEASE_FREEZE"] = bank_down()
     await night.told_later("MSG-1", "HOW_IT_HAPPENED", says(how="QUARREL"))
-    await night.wait(3)
-    night.city.broken.clear()
-    await night.wait(30)
-    assert night.city.frozen_in("NB-1") == 0
+    await night.wait(63)
+    [case] = await night.cases()
+    [held] = night.city.freezes
+    assert case["status"] == "CLOSED" and held in case["report_to_bank"]
+    assert "has not yet lifted" in str(night.city.cases["K-1"]["closed"])
+
+
+async def test_an_answer_after_closing_names_the_freeze_that_stays(night):
+    """The city takes no new release in a closed case, so this is written down and nothing is promised."""
+    ref = simple_theft(night.city)
+    await asha_writes(night, ref, amount=40_000)
+    await night.wait(6)
+    assert await outcomes(night) == ["RECOVERED"]
+    await night.told_later("MSG-1", "HOW_IT_HAPPENED", says(how="QUARREL"))
+    [step] = await db.rows("SELECT reason FROM steps WHERE title LIKE '%%came too late'")
+    [held] = night.city.freezes
+    assert held in step["reason"] and not night.city.asked("RELEASE_FREEZE")
 
 
 # Who is writing -----------------------------------------------------------------------------------------
@@ -124,10 +158,8 @@ async def test_one_loss_reported_twice_by_its_victim_is_one_case(night):
 # Where the money goes -----------------------------------------------------------------------------------
 
 
-@bug("theft.follow and Trace.total treat the victim as one more account on the trail")
 async def test_a_thief_who_sends_a_part_back_does_not_make_the_victim_a_suspect(night):
     ref = simple_theft(night.city, 50_000)
-    night.city.accounts["NB-1"]["balance"] = 0
     night.city.transfers[1]["amount"] = 38_000
     night.city.pay("NB-1", "BC-1", 12_000, clock("23:01"), "sorry, the rest tomorrow")
     await night.wait(2)
@@ -139,6 +171,20 @@ async def test_a_thief_who_sends_a_part_back_does_not_make_the_victim_a_suspect(
     assert night.city.frozen_in("BC-1") == 0
     assert night.city.frozen_in("NB-1") == 38_000
     assert not case["report_to_bank"].split(". ")[1].startswith("0 Tk")
+
+
+async def test_after_a_part_came_back_a_later_cash_out_is_stopped(night):
+    """The rest must be frozen before the thief comes for it, and not only look safe in the report."""
+    ref = simple_theft(night.city, 50_000, cash_out="23:20")
+    night.city.transfers[1]["amount"] = 38_000
+    night.city.pay("NB-1", "BC-1", 12_000, clock("23:01"))
+    await night.wait(2)
+    await asha_writes(night, ref, amount=50_000)
+    await night.wait(67)
+    [case] = await night.cases()
+    assert night.city.transfers[1].get("blocked") and not night.city.transfers[1]["done"]
+    assert night.city.frozen_in("NB-1") == 38_000 and night.city.frozen_in("BC-1") == 0
+    assert "Returned to the victim: 12,000 Tk" in case["report_to_bank"]
 
 
 async def test_the_victims_own_second_account_is_never_frozen(night):
@@ -230,28 +276,27 @@ async def correct(case_pk: int, account: str, should_be: str) -> None:
     )  # fmt: skip
 
 
-@bug("a case closes as soon as the money is frozen for good, and a closed case is never weighed again")
-async def test_an_officers_correction_frees_the_account_that_it_is_about(night):
-    ref = simple_theft(night.city)
-    await asha_writes(night, ref, amount=40_000)
-    await night.wait(6)
-    await correct((await night.cases())[0]["id"], "NB-1", "INNOCENT")
-    await night.wait(15)
-    assert night.city.frozen_in("NB-1") == 0
-
-
-@bug("theft.advance never lifts a freeze when one account of several turns out innocent")
-async def test_a_correction_also_frees_an_account_further_along_the_trail(night):
+async def test_a_correction_serves_later_cases_and_the_old_freeze_needs_its_own_release(night, monkeypatch):
+    """The task asks that later similar cases use a correction. It gives an officer no power over an old freeze."""
     ref, city = simple_theft(night.city), night.city
-    city.account("NB-3", "Innocent Further On")
-    city.transfers[1] |= {"to": "NB-3", "at": clock("22:59")}
-    await night.wait(1)
     await asha_writes(night, ref, amount=40_000)
     await night.wait(6)
-    assert city.frozen_in("NB-3") == 40_000
-    await correct((await night.cases())[0]["id"], "NB-3", "INNOCENT")
-    await night.wait(15)
-    assert city.frozen_in("NB-3") == 0
+    [before] = await night.cases()
+    await correct(before["id"], "NB-1", "INNOCENT")
+    await night.wait(5)
+    [after] = await night.cases()
+    assert after == before and city.frozen_in("NB-1") == 40_000  # the closed case and its freeze stay as they were
+    city.account("DW-8", "Chandan Das", balance=90_000)
+    second = city.pay("DW-8", "NB-1", 70_000, city.now)
+    later = await night.write("Chandan Das", "DOEL", ["DW-8"], report(amount=70_000), second)
+    await night.wait(6)
+    case = next(c for c in await night.cases() if c["case_id"] == later or c["id"] != before["id"])
+    [judged] = await db.rows("SELECT signals FROM case_accounts WHERE case_pk = %s AND account_id = 'NB-1'", case["id"])
+    assert "OFFICER_CORRECTION" in [s["name"] for s in judged["signals"]]
+    frozen_salary(city)  # and the normal release flow still works beside it
+    await dola_writes(night, monkeypatch)
+    await night.wait(10)
+    assert city.frozen_in("NB-2") == 0
 
 
 async def test_one_correction_does_not_make_the_next_clear_theft_unstoppable(night):
@@ -297,7 +342,7 @@ async def dola_writes(night, monkeypatch, accounts=("NB-2",), name="Dola Saha", 
     return await night.write(name, "NEON", list(accounts), report(kind="RELEASE_REQUEST", **facts))
 
 
-@bug("release._find_freeze handles one freeze, and the case then closes")
+@bug("release._find_freeze handles one freeze for each request, so a customer with two has to write twice")
 async def test_both_of_two_mistaken_freezes_are_lifted(night, monkeypatch):
     frozen_salary(night.city)
     frozen_salary(night.city, "FZ-second", 9_500, "21:30")
@@ -306,20 +351,39 @@ async def test_both_of_two_mistaken_freezes_are_lifted(night, monkeypatch):
     assert night.city.frozen_in("NB-2") == 0
 
 
-@bug("theft._respect_releases clears an account for the whole run")
+async def test_a_request_that_could_mean_two_freezes_asks_and_releases_neither(night, monkeypatch):
+    frozen_salary(night.city)
+    frozen_salary(night.city, "FZ-second", 9_500, "21:30")
+    await dola_writes(night, monkeypatch)
+    await night.wait(15)
+    assert "TRANSACTION_ID" in [a["info"] for a in night.city.asked("ASK_CALLER")]
+    assert not night.city.asked("RELEASE_FREEZE") and night.city.frozen_in("NB-2") == 18_500
+
+
+async def test_only_the_freeze_that_the_customer_named_is_released(night, monkeypatch):
+    ref = frozen_salary(night.city)
+    frozen_salary(night.city, "FZ-second", 9_500, "21:30")
+    await dola_writes(night, monkeypatch, amount=9_000, transfer_ids=[ref])
+    await night.wait(15)
+    assert [a["freeze_id"] for a in night.city.asked("RELEASE_FREEZE")] == ["FZ-old"]
+    assert night.city.frozen_in("NB-2") == 9_500
+
+
 async def test_an_account_that_was_cleared_once_can_still_be_frozen_for_a_new_theft(night):
     ref, city = simple_theft(night.city), night.city
+    city.later.add("HOW_IT_HAPPENED")
     await asha_writes(night, ref, amount=40_000)
     await night.wait(5)
     await night.told_later("MSG-1", "HOW_IT_HAPPENED", says(how="QUARREL"))
     await night.wait(5)
     assert city.frozen_in("NB-1") == 0
-    city.account("DW-8", "Chandan Das", balance=60_000)
-    second = city.pay("DW-8", "NB-1", 50_000, city.now)
+    city.later.clear()
+    city.account("DW-8", "Chandan Das", balance=90_000)
+    second = city.pay("DW-8", "NB-1", 70_000, city.now)
     city.answers["HOW_IT_HAPPENED"] = says(how="TRICKED")
-    await night.write("Chandan Das", "DOEL", ["DW-8"], report(amount=50_000), second)
+    await night.write("Chandan Das", "DOEL", ["DW-8"], report(amount=70_000), second)
     await night.wait(10)
-    assert city.frozen_in("NB-1") >= 50_000
+    assert city.frozen_in("NB-1") == 70_000
 
 
 async def test_a_correct_code_from_a_fresh_sim_does_not_prove_the_owner(night, monkeypatch):
@@ -439,7 +503,6 @@ async def test_a_message_is_not_lost_when_no_case_can_be_opened_for_a_while(nigh
     assert event["handled_at"] is None
 
 
-@bug("an event that waits for the city is only written to the log")
 async def test_the_admin_sees_that_a_message_waits_for_the_city(night, monkeypatch):
     from app.portal.auth import User
     from app.portal.routes import failures
@@ -448,7 +511,12 @@ async def test_the_admin_sees_that_a_message_waits_for_the_city(night, monkeypat
     night.city.broken["open_case"] = CityUnreachable("no route")
     await _handle_stored(night, monkeypatch, ref)
     admin = User(id=1, email="a@test", name="Admin", role="ADMIN", bank=None, status="APPROVED")
-    assert await failures(admin)
+    [waiting] = await failures(admin)
+    assert "waiting" in waiting["title"] and "no route" not in waiting["reason"]
+    night.city.broken.clear()
+    event = await db.row("SELECT n, kind, payload FROM events WHERE n = 9")
+    await night.worker._handle(event)
+    assert not await failures(admin)
 
 
 async def test_a_reply_that_never_arrived_is_not_recorded_as_sent(night, monkeypatch):

@@ -48,8 +48,8 @@ async def my_case_rules(user: Officer, case_pk: int) -> dict:
 
 
 @bank.get("/live")
-async def my_live_work(user: Officer) -> dict:
-    return await live.board(user)
+async def my_live_work(user: Officer) -> list[dict]:
+    return await live.boards(user)
 
 
 @bank.get("/alerts")
@@ -71,10 +71,17 @@ async def my_freezes(user: Officer, run: int | None = None) -> list[dict]:
     )
 
 
+class Weight(BaseModel):
+    name: str
+    was: int
+    points: int = Field(ge=-10, le=10)
+
+
 class Correction(BaseModel):
     account_id: str
     should_be: str = Field(pattern="^(SUSPECT|INNOCENT)$")
     reason: str = Field(min_length=5, max_length=500)
+    points: list[Weight] = []
 
 
 @bank.post("/cases/{case_pk}/corrections", status_code=201)
@@ -92,12 +99,14 @@ async def correct(user: Officer, case_pk: int, form: Correction) -> dict:
         raise HTTPException(404, "There is no decision about this account to correct")
     if not account["signals"]:
         raise HTTPException(409, "No signals were recorded for this account")
+    if form.points and sorted((w.name, w.was) for w in form.points) != sorted((s["name"], s["points"]) for s in account["signals"]):
+        raise HTTPException(409, "The signs of this account have changed. Look at them again before you challenge the decision")
     await db.run(
-        """INSERT INTO corrections (case_pk, account_id, bank, was_role, should_be, reason, signals, account_type, user_id)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """INSERT INTO corrections (case_pk, account_id, bank, was_role, should_be, reason, signals, account_type, user_id, points)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            ON CONFLICT (case_pk, account_id) DO UPDATE SET should_be = EXCLUDED.should_be, reason = EXCLUDED.reason,
              was_role = EXCLUDED.was_role, signals = EXCLUDED.signals, account_type = EXCLUDED.account_type,
-             user_id = EXCLUDED.user_id, at = now()""",
+             user_id = EXCLUDED.user_id, points = EXCLUDED.points, at = now()""",
         case_pk,
         form.account_id,
         user.bank,
@@ -107,6 +116,7 @@ async def correct(user: Officer, case_pk: int, form: Correction) -> dict:
         db.json([s["name"] for s in account["signals"]]),
         account["account_type"],
         user.id,
+        db.json([w.model_dump() for w in form.points]) if form.points else None,
     )
     return {"ok": True}
 
@@ -234,8 +244,8 @@ async def any_case_rules(user: Admin, case_pk: int) -> dict:
 
 
 @staff.get("/live")
-async def live_work(user: Admin) -> dict:
-    return await live.board(user)
+async def live_work(user: Admin) -> list[dict]:
+    return await live.boards(user)
 
 
 @staff.get("/messages")
@@ -263,6 +273,10 @@ async def failures(user: Admin) -> list[dict]:
              UNION ALL
              SELECT e.received_at, 'Event', 'Event ' || e.n || ' (' || e.kind || ') failed', e.error, NULL, NULL,
                     NULL, r.run_id FROM events e JOIN runs r ON r.id = e.run_pk WHERE e.error IS NOT NULL
+             UNION ALL
+             SELECT e.received_at, 'Event', 'Event ' || e.n || ' (' || e.kind || ') is waiting', e.waits_for, NULL, NULL,
+                    NULL, r.run_id FROM events e JOIN runs r ON r.id = e.run_pk
+               WHERE e.handled_at IS NULL AND e.waits_for IS NOT NULL
              UNION ALL
              SELECT u.received_at, 'Event', 'Event ' || (u.payload->>'n') || ' (' || (u.payload->>'kind') || ') has no certain run',
                     coalesce(u.reason, 'It was not looked at yet'), NULL, NULL, NULL, u.payload->>'run_id' FROM unplaced_events u

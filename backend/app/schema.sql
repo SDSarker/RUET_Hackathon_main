@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS unplaced_events (
     received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- An index entry has a size limit and an event hasn't, so a repeat is recognised by its hash.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS waits_for TEXT;  -- why it isn't handled yet; empty once it is
 ALTER TABLE unplaced_events ADD COLUMN IF NOT EXISTS reason TEXT;  -- why it has no place yet
 ALTER TABLE unplaced_events DROP CONSTRAINT IF EXISTS unplaced_events_pkey;
 CREATE UNIQUE INDEX IF NOT EXISTS unplaced_events_once ON unplaced_events (city_url, md5(payload::text));
@@ -245,3 +246,4 @@ CREATE TABLE IF NOT EXISTS corrections (
     at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (case_pk, account_id)
 );
+ALTER TABLE corrections ADD COLUMN IF NOT EXISTS points JSONB;  -- how the officer weighed each sign: name, was, points

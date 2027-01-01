@@ -146,7 +146,8 @@ function AccountCard({ account: a, caseId, frozen, canCorrect, openFirst, onSave
     <article className={`account ${frozen > 0 ? "frozen" : ""}`} id={a.key}>
       <p><b>{a.account_id}</b> <Tag code={a.role} />{frozen > 0 && <> <Tag code="FROZEN" /></>}</p>
       <small>{BANKS[a.bank] ?? a.bank}. Received {taka(a.stolen_in)}{frozen > 0 && `, ${taka(frozen)} frozen`}{a.score !== null && `, score ${a.score}`}</small>
-      {a.corrected_to && <p className="doubt">Challenged by an officer, should be {words(a.corrected_to).toLowerCase()}: {a.correction}</p>}
+      {a.corrected_to && <p className="doubt">Challenged by an officer, should be {words(a.corrected_to).toLowerCase()}: {a.correction}
+        {(a.correction_points ?? []).filter((w) => w.was !== w.points).map((w) => <small key={w.name}>{words(w.name)}: {w.was} to {w.points} points</small>)}</p>}
       {canCorrect && !editing && a.signals.length > 0 && (
         <button className={frozen > 0 && !a.corrected_to ? "" : "quiet"} onClick={() => setEditing(true)}>
           {a.corrected_to ? "Change the challenge" : frozen > 0 ? "Challenge this freeze" : "Challenge this decision"}</button>)}
