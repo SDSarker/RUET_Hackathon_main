@@ -10,6 +10,7 @@ import re
 
 from app import db
 from app.engine.records import BANK_BY_PREFIX, bank_of
+from app.engine.run import DHAKA
 from app.portal.auth import User
 
 _ACCOUNT = re.compile(r"\b(?:" + "|".join(BANK_BY_PREFIX) + r")-\d+\b")
@@ -167,7 +168,7 @@ def shape_message(message: dict, bank: str | None) -> dict:
 def shape_flow(flow: dict, bank: str | None) -> dict:
     """A transfer between two other banks is known by its amount only, not by an id that could be looked up."""
     if bank not in (None, flow["from_bank"], flow["to_bank"]):
-        flow["ref"] = f"{flow['from_bank']} to {flow['to_bank']}, {flow['at']:%H:%M:%S}"
+        flow["ref"] = f"{flow['from_bank']} to {flow['to_bank']}, {flow['at'].astimezone(DHAKA):%H:%M:%S}"
     for side in ("from_account", "to_account"):
         flow[side] = mask_account(flow[side], bank)
     return flow

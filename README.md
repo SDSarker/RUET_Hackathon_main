@@ -91,7 +91,7 @@ The tests about restarts, lost answers and privacy need a database of their own,
 
 ## Cost of the language model
 
-Each call stores its tokens and price. The admin panel shows the total and the cost of each case, which is about one US cent. Preparing all bank documents costs about 0.60 USD, once.
+Each call stores its tokens and price. The admin panel shows the total and the cost of each case, which is about one to two US cents. Preparing all bank documents costs about 0.60 USD, once.
 
 ## Optional tasks
 
