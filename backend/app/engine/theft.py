@@ -513,7 +513,7 @@ async def _stand_guard(case: CaseFile, frozen: int, total: int) -> None:
     if not caller.owner:
         return
     facts = [
-        f"Good news: {taka(frozen)} of the {taka(total)} is frozen now, so nobody can take it out.",
+        f"Good news: {'all' if frozen >= total else taka(frozen) + ' of'} the {taka(total)} is frozen now, so nobody can take it out.",
         "We keep watching it tonight, and will write again when the case is closed.",
         "Please change your PIN and password, and never share a code with a caller.",
     ]

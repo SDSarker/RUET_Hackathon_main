@@ -26,6 +26,10 @@ The amounts are compared with **the account's own history**, not with fixed limi
 
 Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. The trail ends at honest shops. It is calculated again at every look, so new transfers are followed at once. See [`trace.py`](../backend/app/engine/trace.py).
 
+## Corrections by officers
+
+When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. A later account of the same type with similar signs gets 3 points less, or more, and the case shows the correction. It changes the balance but can't decide alone: strong new evidence still counts.
+
 ## Bank rules
 
 Gemini reads each document once and fills in a form: proofs, limits, approvals, duration, night desk. Code then decides which document is in force, following City Notice 1: unknown offices have no authority, replaced and future documents don't count, and a circular wins over a manual. Nothing in the code names a certain bank's limit. When a rule changes during a run, the new document goes through the same path. See [`resolve.py`](../backend/app/rules/resolve.py).
