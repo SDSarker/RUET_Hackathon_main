@@ -63,6 +63,14 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
                   <small>{f.freeze_id}, {f.kind.toLowerCase()}, under {f.basis}
                     {f.expires_at && f.status === "ACTIVE" && `, ends ${clock(f.expires_at)}`}</small></li>))}</ul></section>
           )}
+          {data.final_answers.length > 0 && (
+            <section><h2>Final answers</h2>{data.final_answers.map((a) => (
+              <article key={a.message_id} className="message">
+                <p><b>To {a.to}</b> <small>{clock(a.at)}, {data.kind === "THEFT" && !a.owner ? "not the account's owner, " : ""}
+                  {a.way === "CLOSED_CASE" ? "sent with the closed case" : `reply to ${a.message_id}`}</small></p>
+                <p className="reply">{a.text}</p>
+              </article>))}</section>
+          )}
           {data.messages.length > 0 && (
             <section><h2>Conversation with the caller</h2>{data.messages.map((m) => (
               <article key={m.id} className="message">
@@ -88,9 +96,9 @@ const QUESTIONS: Record<string, string> = {
 
 /** One turn of the conversation: the caller's words on grey, ours on green. */
 function TalkLine({ line, customer }: { line: Line; customer: string }) {
-  const ours = line.kind === "ASKED" || line.kind === "REPLIED" || line.kind === "CLOSED";
+  const ours = line.kind === "ASKED" || ["REPLIED", "FINAL", "CLOSED"].includes(line.kind);
   const about = words(line.info ?? "").toLowerCase();
-  const label = { ASKED: "asked", AVAILABLE: about, LATER: about, NONE: about, REPLIED: "replied", CLOSED: "final answer" }[line.kind];
+  const label = { ASKED: "asked", AVAILABLE: about, LATER: about, NONE: about, REPLIED: "replied", FINAL: "final answer", CLOSED: "final answer" }[line.kind];
   const text = line.kind === "ASKED" ? QUESTIONS[line.info ?? ""] ?? `Asked for: ${about}`
     : line.text || (line.kind === "LATER" ? "Will send it later" : line.kind === "NONE" ? "Doesn't have it" : "");
   return (

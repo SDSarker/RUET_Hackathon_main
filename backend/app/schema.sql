@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (city_url, run_id, fingerprint)
 );
+-- False from the end of a run until every event before the end is stored and handled.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS complete BOOLEAN;
 
 -- The inbox. An event is stored before we answer 200, and is handled afterwards.
 CREATE TABLE IF NOT EXISTS events (
@@ -47,6 +49,12 @@ CREATE TABLE IF NOT EXISTS documents (
     is_pdf    BOOLEAN NOT NULL,
     rule      JSONB,
     prepared_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- The city's own list of documents. What is in it and not in `documents` is still to be read.
+CREATE TABLE IF NOT EXISTS expected_documents (
+    id     TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL
 );
 
 -- Rule changes belong to one run only.

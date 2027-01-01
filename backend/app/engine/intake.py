@@ -3,13 +3,14 @@
 import asyncio
 import logging
 import re
+from datetime import timedelta
 
 from app import db
 from app.city.client import CityError
 from app.engine.casefile import CaseFile, CaseState, Reporter, reply, tell
 from app.engine.run import Run
 from app.engine.signals import taka
-from app.engine.theft import THIRD_PARTY_FACTS
+from app.engine.theft import THIRD_PARTY_FACTS, payments_that_fit
 from app.llm.gemini import LlmUnavailable, Purpose
 from app.llm.reading import MessageReading, read_message
 from app.llm.writing import RECEIVED, answer_question, write_to_caller
@@ -23,7 +24,7 @@ BANK_NAMES = {
     "OHB": "Old Harbour Bank",
     "SKY": "Skyline Bank",
 }
-_TRANSFER = re.compile(r"\bTX-\d+\b", re.IGNORECASE)
+TRANSFER_ID = re.compile(r"\bTX-\d+\b", re.IGNORECASE)
 _ACCOUNT = re.compile(r"\b(?:BC|DW|NB|OH|SK)-\d+\b", re.IGNORECASE)
 
 
@@ -53,7 +54,7 @@ async def read(run: Run, event: dict) -> MessageReading:
             unsure = "An attached file could not be read, so only the text was used"
     if reading is None:
         reading, unsure = _plain_reading(event), "The language model was not available, so simple rules read this message"
-    for ref in [event["transfer_ref"], *_TRANSFER.findall(event["text"])]:
+    for ref in [event["transfer_ref"], *TRANSFER_ID.findall(event["text"])]:
         if ref and ref.upper() not in reading.transfer_ids:
             reading.transfer_ids.insert(0, ref.upper())
     await db.run(
@@ -155,7 +156,7 @@ class FrontDesk:
         )
         release = reading.kind == "RELEASE_REQUEST"
         verified = {} if release else await self._verified_payments(reporter, reading.transfer_ids)
-        same = None if release else self._same_theft(reporter, reading, verified)
+        same = None if release else await self._same_theft(reporter, reading, verified)
         if same and same.status == "OPEN":
             await self._join(same, reporter, reading, verified)
             return same
@@ -188,8 +189,12 @@ class FrontDesk:
                 found[ref] = transfer["from_account"]
         return found
 
-    def _same_theft(self, reporter: Reporter, reading: MessageReading, verified: dict[str, str]) -> CaseFile | None:
-        """A case about the same loss: the same payment in the records, or the same victim and a fitting amount."""
+    async def _same_theft(self, reporter: Reporter, reading: MessageReading, verified: dict[str, str]) -> CaseFile | None:
+        """A case about the same loss: the same payment in the records, or the same victim and a fitting amount.
+
+        One person can lose the same amount twice. So a fitting amount is only a possible match, and the
+        records must show no other payment that this report could be about.
+        """
         refs = set(verified)
         for case in self.cases.values():
             if case.kind != "THEFT":
@@ -198,7 +203,8 @@ class FrontDesk:
             owner = next((r for r in state.reporters if r.owner), None)
             if reporter.owner and owner and owner.customer_id != reporter.customer_id:
                 continue  # two customers who each speak for themselves are two victims, whatever they name
-            shared = refs & set(state.claimed_refs)
+            in_case = await self._payments_in(case)
+            shared = refs & in_case
             if any(not owner or verified[ref] in owner.accounts for ref in shared):
                 return case
             amounts = (reading.amount, state.claimed_amount)
@@ -210,9 +216,38 @@ class FrontDesk:
                 # Nobody gave an amount to compare, so a name alone must carry it: only the same full name does.
                 named = reading.owner_name if not reporter.owner else reporter.name
                 names_victim = set(named.lower().split()) == set(state.owner_name.lower().split())
-            if fits and not new_payment and (own or names_victim):
+            possible = fits and not new_payment and (own or names_victim)
+            if possible and not await self._another_loss(case, reporter, reading, refs, in_case):
                 return case
         return None
+
+    async def _payments_in(self, case: CaseFile) -> set[str]:
+        """The stolen payments of a case: named by a caller, or found in the victim's records."""
+        found = await db.rows(
+            """SELECT f.ref FROM case_flows f JOIN case_accounts a ON a.case_pk = f.case_pk AND a.account_id = f.from_account
+               WHERE f.case_pk = %s AND a.role = 'VICTIM'""",
+            case.pk,
+        )
+        return {f["ref"] for f in found} | set(case.state.claimed_refs)
+
+    async def _another_loss(
+        self, case: CaseFile, reporter: Reporter, reading: MessageReading, refs: set[str], in_case: set[str]
+    ) -> bool:
+        """Whether the victim's records hold a payment that fits this report and isn't the one in the case."""
+        victim = next((r for r in (*case.state.reporters, reporter) if r.owner), None)
+        if victim is None:
+            return False  # two relatives wrote, and neither could tell us whose records to look at
+        known, fitting = set(), set()
+        for account_id in victim.accounts:
+            account = await self.run.account(account_id, max_age=3)
+            if account:
+                known |= {p.ref for p in account.payments if p.ref in in_case}
+                since = self.run.now() - timedelta(hours=36)
+                fitting |= {p.ref for p in payments_that_fit(account, reading.amount, since)}
+        if refs and known:
+            return not refs & known
+        # A case that has not found its payment yet will take one of those that fit.
+        return len(fitting - known) > (0 if known else 1)
 
     async def _join(self, case: CaseFile, reporter: Reporter, reading: MessageReading, verified: dict[str, str]) -> None:
         """Only payments from the records join the case. What else a second caller claims stays in their message."""
@@ -256,9 +291,15 @@ class FrontDesk:
 
     async def _close_duplicate(self, case: CaseFile, first: CaseFile) -> None:
         reporter = case.state.reporters[0]
-        known = await db.row("SELECT message_to_caller FROM cases WHERE id = %s", first.pk)
+        told = first.caller  # when a relative wrote first, the owner got the result as a reply of their own
+        known = await db.row(
+            """SELECT CASE WHEN c.state->'reporters'->0->>'message_id' = m.id THEN c.message_to_caller ELSE m.reply END AS text
+               FROM cases c JOIN messages m ON m.run_pk = c.run_pk AND m.id = %s WHERE c.id = %s""",
+            told.message_id,
+            first.pk,
+        )
         owner = reporter.owner and any(r.customer_id == reporter.customer_id for r in first.state.reporters)
-        text = (known["message_to_caller"] if owner else None) or " ".join(THIRD_PARTY_FACTS)
+        text = (known["text"] if owner and known else None) or " ".join(THIRD_PARTY_FACTS)
         why = f"Case {first.case_id} already covers this loss"
         await case.close("DUPLICATE", text, f"Outcome: DUPLICATE. {why}.", why, [])
 

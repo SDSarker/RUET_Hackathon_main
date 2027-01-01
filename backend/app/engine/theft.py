@@ -115,6 +115,12 @@ async def find_thefts(case: CaseFile) -> list[tuple[str, Payment]]:
         match = await _search_by_amount(case, owner.accounts)
         if match:
             found[match[1].ref] = match
+    if not found:
+        for ref in case.state.leads:  # nothing else led to a payment, so see whether the records know these
+            match = await _claimed_payment(case, ref)
+            if match:
+                case.doubt(f"Only a police report that did not fit named {ref}. The records alone decide about it")
+                found[ref] = match
     if found and owner:
         for victim, payment in await _siblings(case, list(found.values())):
             found.setdefault(payment.ref, (victim, payment))
@@ -156,20 +162,37 @@ async def _claimed_payment(case: CaseFile, ref: str) -> tuple[str, Payment] | No
     return victim, payment
 
 
+def payments_that_fit(account: Account, amount: int | None, since: datetime) -> list[Payment]:
+    """Recent payments out of this account that a report without a transfer id could mean."""
+    recent = [p for p in account.payments if not p.incoming and p.at >= since and p.other != CASH]
+    if amount:
+        return [p for p in recent if abs(p.amount - amount) <= 0.05 * amount]
+    return [p for p in recent if p.amount >= 2000 and not account.knows(p)]
+
+
+async def payments_of_other_cases(run_pk: int, case_pk: int, accounts: list[str]) -> set[str]:
+    """Payments out of these accounts that other cases already look into."""
+    found = await db.rows(
+        """SELECT f.ref FROM case_flows f JOIN cases c ON c.id = f.case_pk
+           WHERE c.run_pk = %s AND c.id <> %s AND f.from_account = ANY(%s)""",
+        run_pk,
+        case_pk,
+        accounts,
+    )
+    return {f["ref"] for f in found}
+
+
 async def _search_by_amount(case: CaseFile, own_accounts: list[str]) -> tuple[str, Payment] | None:
     """The caller gave no usable id: look for one payment that fits what they said."""
     claimed = case.state.claimed_amount
+    taken = await payments_of_other_cases(case.run.pk, case.pk, own_accounts)
     candidates = []
     for account_id in own_accounts:
         account = await case.run.account(account_id, max_age=3)
         if not account:
             continue
         since = case.run.now() - timedelta(hours=36)
-        recent = [p for p in account.payments if not p.incoming and p.at >= since and p.other != CASH]
-        if claimed:
-            fitting = [p for p in recent if abs(p.amount - claimed) <= 0.05 * claimed]
-        else:
-            fitting = [p for p in recent if p.amount >= 2000 and not account.knows(p)]
+        fitting = [p for p in payments_that_fit(account, claimed, since) if p.ref not in taken]
         candidates += [(account_id, p) for p in fitting]
     strangers = [c for c in candidates if not (await case.run.account(c[0], max_age=3)).knows(c[1])]
     candidates = strangers or candidates
@@ -486,6 +509,9 @@ async def _lift_own_freezes(case: CaseFile, trace: Trace, why: str) -> bool:
         tries = [a for a in await case.actions("RELEASE_FREEZE") if a["request"]["freeze_id"] == held["freeze_id"]]
         if any(a["status"] in OPEN_ACTIONS for a in tries):
             continue
+        if tries and (tries[-1]["result"] or {}).get("status") == "ACCEPTED":
+            waiting = True  # accepted, but the bank's records don't show it yet
+            continue
         if len(tries) >= freezing.MAX_ATTEMPTS:
             case.doubt(f"The freeze {held['freeze_id']} on {held['account_id']} is still in place: the bank did not lift it")
             continue
@@ -573,7 +599,7 @@ async def _close(case: CaseFile, outcome: str, facts: list[str], fallback: str, 
     message = await write_to_caller(purpose, caller.language, facts, fallback)
     if caller is not first:
         # A relative opened the case and the owner wrote later. Only the owner may hear how it ended.
-        await reply(case.run, caller.message_id, message, case.pk)
+        await reply(case.run, caller.message_id, message, case.pk, final=True)
         message = await write_to_caller(purpose, first.language, THIRD_PARTY_FACTS, neutral)
     statement = case.statement()
     evidence = list(dict.fromkeys([*evidence, *([statement] if statement else []), *case.state.police_files]))

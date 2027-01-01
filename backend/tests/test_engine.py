@@ -95,9 +95,10 @@ def test_one_small_payment_is_still_the_owners_own():
     assert outgoing_flows(holder, [arrival]) == []
 
 
-def police_case(report_for, origins_of):
+def police_case(report_for, origins_of, statement=None):
     files = {"F-1": {"matches": True, "amount": 1, "transfers": report_for}}
-    return SimpleNamespace(state=SimpleNamespace(police_files=files, need_police=[]), origins=origins_of)
+    return SimpleNamespace(state=SimpleNamespace(police_files=files, need_police=[], need_all_proof=[]), origins=origins_of,
+                           statement=lambda: statement)  # fmt: skip
 
 
 def test_a_police_report_supports_only_the_money_it_is_about():
@@ -110,3 +111,13 @@ def test_a_rule_that_always_wants_a_police_report_is_still_followed():
     always = FreezeTerms(cite="DOC", proofs=["POLICE_REPORT"])
     case = police_case([], {})
     assert choose_terms(case, BankRule(bank="NEON", permanent=always), 5_000, "NB-1") is always
+
+
+def test_a_temporary_freeze_now_is_better_than_waiting_for_a_statement():
+    lasting, short = FreezeTerms(cite="A", proofs=["TRACE", "STATEMENT"]), FreezeTerms(cite="B", proofs=["TRACE"])
+    rule = BankRule(bank="NEON", permanent=lasting, temporary=short)
+    assert choose_terms(police_case([], {}), rule, 5_000, "NB-1") is short
+    assert choose_terms(police_case([], {}, "ST-1"), rule, 5_000, "NB-1") is lasting
+    assert choose_terms(police_case([], {}), rule, 5_000, "NB-1", now=False) is lasting
+    both = BankRule(bank="NEON", permanent=lasting, temporary=FreezeTerms(cite="C", proofs=["STATEMENT"]))
+    assert choose_terms(police_case([], {}), both, 5_000, "NB-1") is lasting  # neither can be had yet

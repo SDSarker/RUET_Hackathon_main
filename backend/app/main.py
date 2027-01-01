@@ -15,7 +15,7 @@ from app.config import settings
 from app.engine.worker import Engine
 from app.portal import auth, routes
 from app.privacy import setup_logging
-from app.rules.library import prepare_library
+from app.rules.library import missing_documents, prepare_library
 
 log = logging.getLogger(__name__)
 LIBRARY_RETRY = 60  # seconds
@@ -67,10 +67,12 @@ async def receive_event(request: Request) -> dict:
 
 @app.get("/health")
 async def health(response: Response) -> dict:
-    """Ready means: the database answers, and the banks' documents are there. No freeze has a basis without them."""
+    """Ready means: the database answers, and every document in the city's list is read. Freezes need them."""
     documents = (await db.row("SELECT count(*) AS n FROM documents"))["n"]
-    response.status_code = 200 if documents else 503
-    return {"ok": documents > 0, "documents": documents}
+    missing = await missing_documents()
+    ready = documents > 0 and not missing
+    response.status_code = 200 if ready else 503
+    return {"ok": ready, "documents": documents, "missing": len(missing)}
 
 
 @app.get("/live")

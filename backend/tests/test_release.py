@@ -139,6 +139,24 @@ async def test_a_freeze_is_tied_to_one_payment_or_to_none(no_requests):
     assert await frozen_payment(case, account(payments=[payment("TX-3", 500, "NB-7")])) is None
 
 
+async def test_two_equal_payments_of_one_sender_are_two_payments(no_requests):
+    holder = account(payments=[payment("TX-1", 8_000, "NB-7", minutes_ago=60), payment("TX-2", 8_000, "NB-7")])
+    case = FakeCase(holder)
+    case.state.claimed_refs = ["TX-1"]
+    assert await frozen_payment(case, holder) is None
+
+
+async def test_our_own_freeze_of_several_payments_is_tied_to_none(monkeypatch):
+    async def ours(*_):
+        return {"evidence": ["TX-1", "TX-2", "NB-1000"]}
+
+    monkeypatch.setattr(release.db, "row", ours)
+    holder = account(payments=[payment("TX-1", 3_000, "NB-7"), payment("TX-2", 5_000, "NB-8")])
+    case = FakeCase(holder)
+    case.state.claimed_refs = ["TX-1"]
+    assert await frozen_payment(case, holder) is None
+
+
 async def test_an_old_payment_of_the_same_size_is_not_taken_for_a_partly_frozen_one(no_requests):
     old = payment("TX-1", 8_000, "NB-7", minutes_ago=60 * 24 * 30)
     holder = account(payments=[old, payment("TX-2", 20_000, "NB-8")])

@@ -38,6 +38,7 @@ class Answer(BaseModel):
     """What came back after we asked a caller for something."""
 
     status: str
+    message_id: str | None = None  # the message we asked about: it tells who gave this answer
     evidence_id: str | None = None
     text: str = ""
     files: list[str] = Field(default_factory=list)
@@ -50,6 +51,7 @@ class CaseState(BaseModel):
     claimed_amount: int | None = None
     claimed_refs: list[str] = Field(default_factory=list)
     claimed_accounts: list[str] = Field(default_factory=list)
+    leads: list[str] = Field(default_factory=list)  # transfers named only by a police report that did not fit
     answers: dict[str, Answer] = Field(default_factory=dict)
     police_files: dict[str, dict] = Field(default_factory=dict)  # file id -> what the report says
     roles: dict[str, str] = Field(default_factory=dict)  # account -> last role, to log only changes
@@ -144,8 +146,14 @@ class CaseFile:
         """Whom to ask: the owner when they have written, otherwise the first reporter."""
         return next((r for r in self.state.reporters if r.owner), self.state.reporters[0])
 
+    def counts(self, message_id: str | None) -> bool:
+        """Whether what the writer of this message says is evidence. Once the owner writes, only the owner's word is."""
+        writer = next((r for r in self.state.reporters if r.message_id == message_id), None)
+        return writer is None or writer.owner or not self.caller.owner
+
     def answer(self, info: str) -> Answer | None:
-        return self.state.answers.get(info)
+        given = self.state.answers.get(info)
+        return given if given and self.counts(given.message_id) else None
 
     def statement(self) -> str | None:
         """The best caller's statement to send as evidence."""
@@ -359,12 +367,9 @@ class CaseFile:
             await self.tell("RESULT", f"The bank refused: {reason.replace('_', ' ').lower()}", bank=bank)
             return
         if kind == "RELEASE_FREEZE":
-            await db.run(
-                "UPDATE freezes SET status = 'RELEASED' WHERE run_pk = %s AND freeze_id = %s",
-                self.run.pk,
-                request["freeze_id"],
-            )
-            await self.tell("RESULT", "The freeze was lifted", bank=bank)
+            state = await self.freeze_state(request["freeze_id"])
+            title = "The freeze was lifted" if state == "RELEASED" else "The bank accepted the release, but has not lifted it yet"
+            await self.tell("RESULT", title, evidence=[request["freeze_id"]], bank=bank)
             return
         # "Accepted" is not "active", and the freeze may have ended or come under review since. The bank knows.
         now = await self.run.city.freeze(self.run.run_id, result["freeze_id"])
@@ -400,6 +405,13 @@ class CaseFile:
         for held in await self.freezes():
             if held["status"] in HOLDING:
                 await self.refresh_freeze(held)
+
+    async def freeze_state(self, freeze_id: str) -> str:
+        """The state in the city's records. It is stored too if this service made the freeze, in whichever case."""
+        ours = await db.row("SELECT * FROM freezes WHERE run_pk = %s AND freeze_id = %s", self.run.pk, freeze_id)
+        if ours:
+            return await self.refresh_freeze(ours)
+        return (await self.run.city.freeze(self.run.run_id, freeze_id))["status"]
 
     async def refresh_freeze(self, held: dict) -> str:
         now = await self.run.city.freeze(self.run.run_id, held["freeze_id"])
@@ -494,7 +506,7 @@ async def tell(
     )
 
 
-async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None) -> None:
+async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None, final: bool = False) -> None:
     """Answer a caller. It counts as sent only when the city took it; otherwise the event is tried again."""
     for wait in (1, 2, 3):
         try:
@@ -510,4 +522,5 @@ async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None
     else:
         raise CityUnreachable(f"The reply to {message_id} did not get through")
     await db.run("UPDATE messages SET reply = %s WHERE run_pk = %s AND id = %s", text, run.pk, message_id)
-    await tell(run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk)
+    detail = {"final": True} if final else None
+    await tell(run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk, detail=detail)

@@ -30,7 +30,12 @@ def test_names_match_when_a_part_is_missing():
     assert not same_person(None, "Rahima Khatun")
 
 
-def test_a_name_joins_reports_only_with_a_fitting_amount_or_as_the_full_name():
+async def test_a_name_joins_reports_only_with_a_fitting_amount_or_as_the_full_name(monkeypatch):
+    async def none(*_):
+        return set()
+
+    monkeypatch.setattr(FrontDesk, "_payments_in", none)
+
     def reporter(customer, owner):
         return Reporter(message_id="M", customer_id=customer, name=customer, bank="BCB", accounts=[], owner=owner,
                         language="English", summary="")  # fmt: skip
@@ -39,12 +44,12 @@ def test_a_name_joins_reports_only_with_a_fitting_amount_or_as_the_full_name():
     case = SimpleNamespace(kind="THEFT", state=state)
     desk = FrontDesk(None, {1: case})
 
-    def same(name, amount):
+    async def same(name, amount):
         reading = SimpleNamespace(transfer_ids=[], amount=amount, owner_name=name)
-        return desk._same_theft(reporter("Her Son", False), reading, {}) is case
+        return await desk._same_theft(reporter("Her Son", False), reading, {}) is case
 
-    assert same("Rahima Khatun Begum", 5_000) and same("rahima khatun", None)
-    assert not same("Rahima Khatun Begum", None) and not same("Rahima Khatun", 90_000)
+    assert await same("Rahima Khatun Begum", 5_000) and await same("rahima khatun", None)
+    assert not await same("Rahima Khatun Begum", None) and not await same("Rahima Khatun", 90_000)
     other = SimpleNamespace(transfer_ids=[], amount=5_000, owner_name=None)
     namesake = reporter("C-2", True).model_copy(update={"name": "Rahima Khatun"})
-    assert desk._same_theft(namesake, other, {}) is None
+    assert await desk._same_theft(namesake, other, {}) is None

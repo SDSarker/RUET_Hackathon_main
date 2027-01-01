@@ -8,11 +8,12 @@ import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi import Response
 
-from app import db
+from app import db, main
 from app.city.client import CityError, CityUnreachable
 from app.config import settings
-from app.engine import casefile, theft
+from app.engine import casefile, release, theft
 from app.engine.casefile import CaseFile, CaseState, Reporter
 from app.engine.intake import FrontDesk
 from app.engine.run import Run
@@ -20,7 +21,7 @@ from app.engine.theft import _lift_own_freezes, _respect_releases
 from app.engine.trace import Flow, Trace
 from app.engine.worker import Engine, RunWorker, TooEarly
 from app.llm.gemini import LlmUnavailable
-from app.llm.reading import MessageReading
+from app.llm.reading import AnswerReading, MessageReading
 from app.portal import views
 from app.portal.auth import User
 from app.rules import library
@@ -37,7 +38,18 @@ class FakeCity:
         self.sent, self.cases, self.lost, self.refuse, self.status = [], [], {}, None, "RUNNING"
         self.at = NOW
         self.freezes, self.transfers, self.replies, self.closed = {}, {}, [], []
-        self.events, self.down = [], False
+        self.events, self.down, self.accounts = [], False, {}
+
+    async def account(self, run_id, account_id):
+        if account_id not in self.accounts:
+            raise CityError(404, "ACCOUNT_NOT_FOUND", "no")
+        return {"account_id": account_id, "bank": "BCB", "view": "FULL", "type": "PERSONAL", "opened": "2023-01-01", "monthly": []}
+
+    async def account_transfers(self, run_id, account_id):
+        return [
+            {"ref": ref, "at": NOW.isoformat(), "dir": "OUT", "amount": amount, "other_bank": "NEON", "other": other}
+            for ref, amount, other in self.accounts[account_id]
+        ]
 
     async def run(self, run_id):
         return {"status": self.status, "at": self.at.isoformat(), "cases": self.cases}
@@ -79,7 +91,8 @@ async def case(monkeypatch):
     monkeypatch.setattr(settings(), "database_url", URL)
     await db.open_pool()
     tables = (
-        "llm_calls, steps, freezes, actions, case_flows, case_accounts, messages, cases, run_documents, documents, events, runs"
+        "llm_calls, steps, freezes, actions, case_flows, case_accounts, messages, cases, run_documents, documents, events, runs, "
+        "expected_documents"
     )
     await db.run(f"TRUNCATE {tables} CASCADE")
     run = await db.row(
@@ -152,6 +165,10 @@ async def test_our_freeze_is_lifted_before_a_report_is_refused(case):
     assert await _lift_own_freezes(case, Trace(), "not a theft")
     action = (await case.actions("RELEASE_FREEZE"))[0]
     await case.finish(action, {"status": "ACCEPTED", "freeze_id": "FZ-1"})
+    assert [f["status"] for f in await case.freezes()] == ["ACTIVE"]  # accepted, but the bank's records don't show it
+    assert await _lift_own_freezes(case, Trace(), "not a theft")
+    case.run.city.freezes = {"FZ-1": {"status": "RELEASED"}}
+    await case.refresh_freezes()
     assert not await _lift_own_freezes(case, Trace(), "not a theft")
     assert len(await case.actions("RELEASE_FREEZE")) == 1
 
@@ -317,7 +334,7 @@ def reading(*refs, amount=None, owner_name=None):
 async def find_same(case, who, said):
     desk = FrontDesk(case.run, {case.pk: case})
     verified = await desk._verified_payments(who, said.transfer_ids)
-    return desk, verified, desk._same_theft(who, said, verified)
+    return desk, verified, await desk._same_theft(who, said, verified)
 
 
 async def test_a_stranger_who_names_my_payment_does_not_join_my_case(case):
@@ -428,8 +445,8 @@ async def test_missed_events_are_read_again_after_a_long_outage(case, monkeypatc
     async def pass_time(_):
         nonlocal tries
         tries += 1
-        case.run.city.down = tries < 9
-        if tries == 11:
+        case.run.city.down = tries < 60
+        if tries == 120:
             raise asyncio.CancelledError
 
     case.run.city.events = [{"run_id": "R-1", "n": 1, "kind": "MESSAGE", "at": NOW.isoformat()}]
@@ -512,3 +529,230 @@ async def test_whoever_opens_a_case_hears_from_us_once(case, monkeypatch):
     await db.run("UPDATE messages SET reply = NULL")
     await desk.acknowledge(case, "MSG-1")
     assert len(sent) == 1
+
+
+# What the third review asked for -------------------------------------------------------------------------
+
+
+async def test_an_accepted_release_is_not_yet_a_lifted_freeze(case, monkeypatch):
+    async def write(_purpose, _language, _facts, fallback):
+        return fallback
+
+    closed = []
+
+    async def close(outcome, message, *_):
+        closed.append((outcome, message))
+
+    monkeypatch.setattr(release, "write_to_caller", write)
+    monkeypatch.setattr(case, "close", close)
+    await add_freeze(case)
+    action = await add_action(case, "RELEASE_FREEZE", freeze_id="FZ-1", reason="why", evidence=["BC-2"])
+    await case.finish(action, {"status": "ACCEPTED", "freeze_id": "FZ-1"})
+    assert await release._after_release(case, ending=False)  # wait
+    assert closed == []
+    assert await release._after_release(case, ending=True)
+    assert closed[0][0] == "RELEASE_REFUSED"
+    assert "has not confirmed" in closed[0][1]
+    assert [f["status"] for f in await case.freezes()] == ["ACTIVE"]
+    case.run.city.freezes = {"FZ-1": {"status": "RELEASED"}}
+    assert await release._after_release(case, ending=False)
+    assert closed[1][0] == "RELEASED"
+    assert [f["status"] for f in await case.freezes()] == ["RELEASED"]
+
+
+async def test_the_same_amount_lost_twice_makes_two_cases(case):
+    case.state.claimed_amount = 5_000
+    city = case.run.city
+    city.accounts = {"BC-1": [("TX-1", 5_000, "NB-7")]}
+    _, _, same = await find_same(case, reporter(), reading(amount=5_000))
+    assert same is case  # the records hold one such payment, so both messages are about it
+    city.accounts["BC-1"].append(("TX-2", 5_000, "NB-8"))
+    case.run.forget("BC-1")
+    _, _, same = await find_same(case, reporter(), reading(amount=5_000))
+    assert same is None
+    case.state.claimed_refs, city.transfers = ["TX-1"], {"TX-1": "BC-1", "TX-2": "BC-1"}
+    _, _, same = await find_same(case, reporter(), reading("TX-1", amount=5_000))
+    assert same is case
+    _, _, same = await find_same(case, reporter(), reading("TX-2", amount=5_000))
+    assert same is None
+
+
+async def test_the_search_leaves_out_payments_of_another_case(case):
+    case.state.claimed_amount = 5_000
+    case.run.city.accounts = {"BC-1": [("TX-1", 5_000, "NB-7"), ("TX-2", 5_000, "NB-8")]}
+    assert await theft._search_by_amount(case, ["BC-1"]) is None  # two fit, so neither is certain
+    await db.run(
+        """WITH other AS (INSERT INTO cases (run_pk, case_id, kind, state, opened_at)
+             SELECT run_pk, 'K-2', kind, state, opened_at FROM cases WHERE id = %s RETURNING id)
+           INSERT INTO case_flows SELECT id, 'TX-1', 'BC-1', 'NB-7', 'BCB', 'NEON', 5000, 5000, now() FROM other""",
+        case.pk,
+    )
+    assert (await theft._search_by_amount(case, ["BC-1"]))[1].ref == "TX-2"
+
+
+def answered(text="words", files=()):
+    return {"status": "AVAILABLE", "text": text, "evidence_id": "ST-1", "attachments": [{"id": f, "url": f} for f in files]}
+
+
+def working(case, monkeypatch, **read):
+    """A worker whose language model reads every answer as `read`."""
+
+    async def model(*_):
+        return AnswerReading(**({"summary": ""} | read))
+
+    async def download(*_):
+        return b"pdf"
+
+    monkeypatch.setattr("app.engine.worker.read_answer", model)
+    case.run.city.download = download
+    worker = RunWorker(case.run.pk, case.run.city)
+    worker.run, worker.cases = case.run, {case.pk: case}
+    return worker
+
+
+async def test_only_the_owners_word_is_evidence_once_the_owner_writes(case, monkeypatch):
+    worker = working(case, monkeypatch)
+    relative = reporter("C-5", owner=False, message="MSG-1", bank="NEON")
+    case.state.reporters = [relative]
+    await worker._use_answer(case, "HOW_IT_HAPPENED", answered(), "MSG-1")
+    assert case.statement() == "ST-1"
+    case.state.reporters = [relative, reporter()]
+    assert (case.statement(), case.answer("HOW_IT_HAPPENED")) == (None, None)
+    await worker._use_answer(case, "RECIPIENT", answered(), "MSG-1")  # the relative's late answer
+    assert "RECIPIENT" not in case.state.answers
+    await worker._use_answer(case, "HOW_IT_HAPPENED", {"status": "LATER"}, "MSG-9")
+    assert case.answer("HOW_IT_HAPPENED").status == "LATER"  # the owner's answer replaces the relative's
+    await worker._use_answer(case, "HOW_IT_HAPPENED", answered(), "MSG-9")
+    assert case.statement() == "ST-1"
+
+
+REPORT = {"file_kind": "POLICE_REPORT", "file_amount": 5_000, "file_transfer_ids": ["TX-1"]}
+
+
+@pytest.mark.parametrize(
+    ("victim", "fits"),
+    [
+        ({"file_victim_is_customer": "YES"}, True),
+        ({"file_victim_is_customer": "UNCLEAR", "file_victim": "a person"}, True),
+        ({"file_victim_is_customer": "UNCLEAR", "file_victim": "B Person"}, False),
+        ({"file_victim_is_customer": "UNCLEAR"}, False),
+        ({"file_victim_is_customer": "NO"}, False),
+    ],
+)
+async def test_a_police_report_needs_a_certain_victim(case, monkeypatch, victim, fits):
+    case.state.claimed_refs, case.run.city.transfers = ["TX-1"], {"TX-1": "BC-1"}
+    case.run.city.accounts = {"BC-1": [("TX-1", 5_000, "NB-7")]}
+    worker = working(case, monkeypatch, **REPORT, **victim)
+    await worker._use_answer(case, "POLICE_REPORT", answered(files=["F-1"]), "MSG-1")
+    assert case.state.police_files["F-1"]["matches"] is fits
+
+
+async def test_a_report_that_does_not_fit_leaves_only_a_lead(case, monkeypatch):
+    case.state.claimed_refs, case.run.city.transfers = ["TX-1"], {"TX-1": "BC-1", "TX-9": "BC-1"}
+    case.run.city.accounts = {"BC-1": [("TX-1", 5_000, "NB-7"), ("TX-9", 900, "NB-8")]}
+    worker = working(case, monkeypatch, **(REPORT | {"file_transfer_ids": ["TX-9"]}), file_victim_is_customer="YES")
+    await worker._use_answer(case, "POLICE_REPORT", answered(files=["F-1"]), "MSG-1")
+    assert (case.state.claimed_refs, case.state.leads) == (["TX-1"], ["TX-9"])
+    assert [p.ref for _, p in await theft.find_thefts(case)] == ["TX-1"]
+
+
+async def test_words_alone_are_never_a_police_report(case, monkeypatch):
+    worker = working(case, monkeypatch, **REPORT, file_victim_is_customer="YES")
+    await worker._use_answer(case, "POLICE_REPORT", answered("I filed it, for tx-1"), "MSG-1")
+    assert (case.state.police_files, case.state.claimed_refs) == ({}, ["TX-1"])
+
+
+def event(n, kind="MESSAGE", **more):
+    return {"run_id": "R-1", "n": n, "kind": kind, "at": NOW.isoformat(), **more}
+
+
+@pytest.fixture
+async def engine(case, monkeypatch):
+    """An engine that stores events and handles none."""
+
+    async def start(worker):
+        worker.run = await Run.load(worker.pk, case.run.city)
+
+    async def reconcile(*_):
+        pass
+
+    monkeypatch.setattr(settings(), "city_url", "x")
+    monkeypatch.setattr(RunWorker, "start", start)
+    engine = Engine()
+    await engine.city.close()
+    engine.city = case.run.city
+    engine.real_reconcile = engine._reconcile
+    monkeypatch.setattr(engine, "_reconcile", reconcile)
+    yield engine
+
+
+async def numbers(pk):
+    return [e["n"] for e in await db.rows("SELECT n FROM events WHERE run_pk = %s ORDER BY n", pk)]
+
+
+async def test_events_from_before_the_end_are_read_after_it(case, engine, monkeypatch):
+    for one in (event(1), event(3, "RUN_ENDED")):
+        await engine._save(case.run.pk, one)
+    await db.run("UPDATE events SET handled_at = now()")
+    worker = await engine._worker(case.run.pk)
+    await worker._on_run_ended({})
+    case.run.city.events = [event(1), event(2, "CALLER_UPDATE"), event(3, "RUN_ENDED")]
+
+    async def handle(_):
+        await db.run("UPDATE events SET handled_at = now()")
+
+    monkeypatch.setattr("app.engine.worker.asyncio.sleep", handle)
+    await engine.real_reconcile(worker)
+    assert await numbers(case.run.pk) == [1, 2, 3]
+    assert (await db.row("SELECT complete FROM runs"))["complete"]
+
+
+async def test_an_ended_run_with_missing_events_is_continued_after_a_restart(case, engine):
+    await db.run("UPDATE runs SET status = 'ENDED', complete = false")
+    await engine.start()
+    assert list(engine.workers) == [case.run.pk]
+    assert engine.workers[case.run.pk].run.ended
+
+
+async def test_a_late_event_of_an_earlier_run_does_not_enter_the_new_one(case, engine):
+    old = case.run.pk
+    await engine.receive(event(1, "BANK_JOINED", bank="BCB", token="one"))
+    joined = event(1, "BANK_JOINED", bank="BCB", token="two")
+    await engine.receive(joined)
+    new = (await db.row("SELECT max(id) AS id FROM runs"))["id"]
+    ours = event(3, id="MSG-3")
+    case.run.city.events = [joined, ours]  # the inbox of the new run
+    await engine.receive(event(2, id="MSG-2"))  # never seen before, and number 2 is free in both runs
+    await engine.receive(ours)
+    await asyncio.gather(*engine._tasks)
+    assert (await numbers(old), await numbers(new)) == ([1, 2], [1, 3])
+
+
+async def test_rules_wait_until_every_document_of_the_bank_is_read(case):
+    await db.run("INSERT INTO documents VALUES ('D', 'BCB', 'M', '2026-01-01', '2026-01-01', null, '', false, %s)", db.json(RULE))
+    await db.run("INSERT INTO expected_documents VALUES ('D', 'BCB'), ('D-2', 'BCB'), ('D-3', 'NEON')")
+    assert (await library.rule_for(case.run.pk, "BCB", NOW.date())).unread == ["D-2"]
+    response = Response()
+    assert await main.health(response) == {"ok": False, "documents": 1, "missing": 2}
+    assert response.status_code == 503
+    await db.run("DELETE FROM expected_documents WHERE id <> 'D'")
+    assert (await library.rule_for(case.run.pk, "BCB", NOW.date())).unread == []
+    assert (await main.health(response))["ok"]
+
+
+async def test_everyone_who_got_a_final_answer_is_shown_with_it(case):
+    case.state.reporters = [reporter("C-5", owner=False, message="MSG-1", bank="NEON"), reporter()]
+    for number, bank in (("MSG-1", "NEON"), ("MSG-9", "BCB")):
+        await db.run(
+            """INSERT INTO messages (run_pk, id, bank, customer_id, payload, case_pk, at)
+               VALUES (%s, %s, %s, 'C', '{"text": "", "customer": {"name": "N"}, "attachments": []}', %s, %s)""",
+            case.run.pk, number, bank, case.pk, NOW,
+        )  # fmt: skip
+    await case.save()
+    await casefile.tell(case.run, "ACTION", "Replied to the caller", "the result", case_pk=case.pk, message_id="MSG-9",
+                        detail={"final": True})  # fmt: skip
+    await db.run("UPDATE cases SET status = 'CLOSED', closed_at = %s, message_to_caller = 'neutral'", NOW)
+    admin = User(id=1, email="a@example.test", name="A", role="ADMIN", bank=None, status="APPROVED")
+    answers = (await views.case_detail(admin, case.pk))["final_answers"]
+    assert {(a["message_id"], a["owner"], a["way"], a["text"]) for a in answers} == {
+        ("MSG-1", False, "CLOSED_CASE", "neutral"), ("MSG-9", True, "DIRECT_REPLY", "the result")}  # fmt: skip

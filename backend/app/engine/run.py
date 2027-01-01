@@ -22,6 +22,7 @@ class Run:
     ends_at: datetime | None = None
     seconds_per_minute: int = 9
     clock_started: datetime | None = None
+    ended: bool = False
     connected: set[str] = field(default_factory=set)
     _accounts: dict[str, tuple[float, Account]] = field(default_factory=dict)
     _rules: dict[tuple[str, date], BankRule] = field(default_factory=dict)
@@ -38,6 +39,7 @@ class Run:
             ends_at=record["ends_at"],
             seconds_per_minute=record["seconds_per_minute"] or 9,
             clock_started=record["clock_started"],
+            ended=record["status"] == "ENDED",
             connected={b["bank"] for b in banks},
         )
 

@@ -24,9 +24,10 @@ export type Freeze = {
   freeze_id: string; account_id: string; bank: string; amount: number; kind: string; status: string; basis: string;
   at: string; expires_at: string | null; case_id?: string; case_link?: number; run_id?: string;
 };
-export type Line = { at: string; kind: "ASKED" | "AVAILABLE" | "LATER" | "NONE" | "REPLIED" | "CLOSED"; info: string | null; text: string; files: number };
+export type Line = { at: string; kind: "ASKED" | "AVAILABLE" | "LATER" | "NONE" | "REPLIED" | "FINAL" | "CLOSED"; info: string | null; text: string; files: number };
 export type CaseDetail = ListedCase & {
-  viewer_is_home: boolean; cost_usd: number; llm_calls: number; message_to_caller: string | null;
+  viewer_is_home: boolean; cost_usd: number; llm_calls: number;
+  final_answers: { message_id: string; to: string; owner: boolean; at: string; way: "CLOSED_CASE" | "DIRECT_REPLY"; text: string }[];
   report_to_bank: string | null; steps: Step[]; accounts: CaseAccount[]; flows: Flow[]; freezes: Freeze[];
   messages: { id: string; bank: string; at: string; text: string; customer: string; summary: string; reply: string | null; files: number; talk: Line[] }[];
   linked: { id: number; case_id: string; title: string; account_id: string }[];

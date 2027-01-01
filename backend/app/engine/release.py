@@ -153,9 +153,10 @@ async def _identity(case: CaseFile, account: Account) -> bool:
 async def _frozen_payment(case: CaseFile, account: Account, freeze: dict) -> Payment | None:
     """The one payment whose money the freeze holds, or None when more than one could be it.
 
-    For a freeze of our own we know the payment, because our request named it. A freeze from an earlier
-    shift names no payment, so it must fit exactly one recent credit. What the caller says can choose
-    between a whole and a partly frozen payment, but never between two that fit equally well.
+    A freeze of our own names the payments that it was made for. A freeze from an earlier shift names
+    none, so it must fit exactly one recent credit. Two credits of one sender are still two payments.
+    What the caller says can choose between a whole and a partly frozen payment, but never between two
+    that fit equally well.
     """
     ours = await db.row(
         """SELECT request->'evidence' AS evidence FROM actions WHERE run_pk = %s AND type = 'REQUEST_FREEZE'
@@ -167,17 +168,18 @@ async def _frozen_payment(case: CaseFile, account: Account, freeze: dict) -> Pay
     claimed = set(case.state.claimed_refs)
     if ours:
         traced = [p for p in incoming if p.ref in ours["evidence"]]
-        named = [p for p in traced if p.ref in claimed]
-        return (named or traced or [None])[-1]
+        if len(traced) > 1:
+            case.doubt("The freeze holds money of several payments, so a statement about one of them proves nothing")
+        return traced[0] if len(traced) == 1 else None
     fitting = [p for p in incoming if p.amount >= freeze["amount"]]
     recent = [p for p in fitting if p.at >= case.run.now() - RECENT] or fitting
     exact, larger = ([p for p in recent if (p.amount == freeze["amount"]) is same] for same in (True, False))
     group = exact or larger
-    others = {p.other for p in larger} - {p.other for p in exact} if exact else set()
-    if len({p.other for p in group}) > 1 or (others and not any(p.ref in claimed for p in exact)):
+    partly = bool(exact and larger) and exact[0].ref not in claimed  # it could be a part of a larger payment
+    if len(group) > 1 or partly:
         case.doubt("Several payments could be the frozen one, so a statement about one of them proves nothing")
         return None
-    return group[-1] if group else None
+    return group[0] if group else None
 
 
 async def _compare(case: CaseFile, account: Account, statement: str, about: str) -> StatementCheck:
@@ -235,22 +237,34 @@ async def _after_release(case: CaseFile, ending: bool) -> bool:
     if not requests:
         return False
     last = requests[-1]
+    freeze_id, answer = last["request"]["freeze_id"], last["result"] or {}
     if last["status"] in OPEN_ACTIONS and not ending:
         return True
-    freeze = await case.run.city.freeze(case.run.run_id, last["request"]["freeze_id"])  # the bank's own word
-    if freeze["status"] != "RELEASED" and (last["result"] or {}).get("status") != "ACCEPTED":
-        reason = (last["result"] or {}).get("reason", "no answer")
-        await _refuse(case, f"The bank did not accept the release: {reason}", None)
-        return True
-    await _clear_in_theft_case(last["request"]["freeze_id"], case)
-    facts = ["The freeze on their money was lifted, and they can use it again.", "We are sorry for the trouble."]
-    await _close(case, "RELEASED", facts, last["request"]["reason"], last["request"]["evidence"])
+    # "Accepted" is an answer to our request. Only the state of the freeze says whether the money is free.
+    state = await case.freeze_state(freeze_id)
+    if state == "RELEASED":
+        facts = ["The freeze on their money was lifted, and they can use it again.", "We are sorry for the trouble."]
+        await _close(case, "RELEASED", facts, last["request"]["reason"], last["request"]["evidence"])
+    elif state == "LAPSED":
+        await _refuse(case, "The freeze had already ended by itself", None, found_freeze=False)
+    elif answer.get("status") == "REJECTED":
+        await _refuse(case, f"The bank did not accept the release: {answer.get('reason', 'no reason given')}", None)
+    elif last["status"] == "FAILED":
+        await _refuse(case, "The bank did not take the request for a release", None)
+    elif ending:
+        case.doubt(f"The release of {freeze_id} was asked for, but the bank's records still show it as {state.lower()}")
+        facts = [
+            "We asked the bank to lift the freeze on their money.",
+            "The bank has not confirmed yet that it is lifted, so the money may still be frozen.",
+            "Their bank can tell them when it is done.",
+        ]
+        await _close(case, "RELEASE_REFUSED", facts, "The bank did not confirm the release in time", last["request"]["evidence"])
+    else:
+        await case.tell_once(
+            "release-unconfirmed", "DECISION", "Waiting until the bank's records show the release",
+            f"The request was accepted, but {freeze_id} is still {state.replace('_', ' ').lower()}",
+        )  # fmt: skip
     return True
-
-
-async def _clear_in_theft_case(freeze_id: str, case: CaseFile) -> None:
-    """If this service made the freeze, the theft case must not freeze the account again."""
-    await db.run("""UPDATE freezes SET status = 'RELEASED' WHERE run_pk = %s AND freeze_id = %s""", case.run.pk, freeze_id)
 
 
 async def _refuse(case: CaseFile, why: str, freeze: dict | None, payment: Payment | None = None, found_freeze: bool = True) -> None:

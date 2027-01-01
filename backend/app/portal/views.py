@@ -98,19 +98,34 @@ async def case_detail(user: User, case_pk: int) -> dict | None:
     cost = await db.row(
         "SELECT coalesce(sum(cost_usd), 0)::float AS usd, count(*) AS calls FROM llm_calls WHERE case_pk = %s", case_pk
     )
+    messages = await _messages(case_pk, bank) if home else []
     return listed | {
         "viewer_is_home": home,
         "cost_usd": cost["usd"],
         "llm_calls": cost["calls"],
-        "message_to_caller": case["message_to_caller"] if home else None,
+        "final_answers": final_answers(messages, case["state"]["reporters"]),
         "report_to_bank": mask_text(case["report_to_bank"] or "", bank) if home else None,
-        "messages": await _messages(case_pk, bank) if home else [],
+        "messages": messages,
         "steps": await _steps(case_pk, bank, home),
         "accounts": await _accounts(case_pk, bank),
         "flows": await _flows(case_pk, bank),
         "freezes": await _freezes(case_pk, bank),
         "linked": await _linked(case_pk, case["run_pk"], bank),
     }
+
+
+def final_answers(messages: list[dict], reporters: list[dict]) -> list[dict]:
+    """Who heard how the case ended, and in which way. A relative and the owner get different words."""
+    owners = {r["message_id"] for r in reporters if r["owner"]}
+    found = []
+    for message in messages:
+        last = next((line for line in reversed(message["talk"]) if line["kind"] in ("CLOSED", "FINAL")), None)
+        if last:
+            found.append({
+                "message_id": message["id"], "to": message["customer"], "owner": message["id"] in owners, "at": last["at"],
+                "way": "CLOSED_CASE" if last["kind"] == "CLOSED" else "DIRECT_REPLY", "text": last["text"],
+            })  # fmt: skip
+    return found
 
 
 async def _messages(case_pk: int, bank: str | None) -> list[dict]:
@@ -138,7 +153,7 @@ async def _conversation(case_pk: int) -> dict[str, list[dict]]:
              FROM events e JOIN messages m ON m.run_pk = e.run_pk AND m.id = e.payload->>'message_id'
              WHERE m.case_pk = %(case)s AND e.kind = 'CALLER_UPDATE'
            UNION ALL
-           SELECT s.message_id, s.at, 'REPLIED', NULL, s.reason, 0
+           SELECT s.message_id, s.at, CASE WHEN s.detail ? 'final' THEN 'FINAL' ELSE 'REPLIED' END, NULL, s.reason, 0
              FROM steps s WHERE s.case_pk = %(case)s AND s.title = 'Replied to the caller'
            UNION ALL
            SELECT c.state->'reporters'->0->>'message_id', c.closed_at, 'CLOSED', NULL, c.message_to_caller, 0
@@ -160,8 +175,10 @@ def shape_message(message: dict, bank: str | None) -> dict:
         for line in message["talk"]:
             line["text"] = mask_text(line["text"], bank)
         return message
+    # That they got a final answer may be known here, but not its words.
+    talk = [line | {"text": HIDDEN_REASON} for line in message["talk"] if line["kind"] in ("CLOSED", "FINAL")]
     hidden = {"customer": f"A customer of {message['bank']}", "text": HIDDEN_REASON, "summary": "", "reply": None, "files": 0,
-              "talk": []}  # fmt: skip
+              "talk": talk}  # fmt: skip
     return message | hidden
 
 

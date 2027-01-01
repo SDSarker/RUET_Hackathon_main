@@ -68,14 +68,21 @@ async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose)
 
 async def prepare_library(city: CityClient) -> int:
     """Download and read every document that isn't prepared yet. Returns how many are still missing."""
+    listed = await city.documents()
+    await db.run(
+        """INSERT INTO expected_documents (id, issuer) SELECT * FROM unnest(%s::text[], %s::text[])
+           ON CONFLICT (id) DO UPDATE SET issuer = EXCLUDED.issuer""",
+        [d["id"] for d in listed],
+        [d["issuer"] for d in listed],
+    )
     known = {d["id"] for d in await db.rows("SELECT id FROM documents")}
-    missing = [d for d in await city.documents() if d["id"] not in known]
+    missing = [d for d in listed if d["id"] not in known]
 
     async def add(document: dict) -> bool:
         try:
             row = await _prepare(document, city, "", Purpose("prepare document"))
-        except LlmUnavailable:
-            log.error("Document %s could not be prepared; it is tried again on the next start", document["id"])
+        except Exception as error:  # one broken document must not hold up the others
+            log.error("Document %s could not be prepared; it is tried again in a minute: %s", document["id"], error)
             return False
         await db.run(
             """INSERT INTO documents (id, issuer, title, issued, effective, replaces, body, is_pdf, rule)
@@ -86,6 +93,17 @@ async def prepare_library(city: CityClient) -> int:
         return True
 
     return (await asyncio.gather(*(add(document) for document in missing))).count(False)
+
+
+async def missing_documents(issuer: str | None = None) -> list[str]:
+    """Documents that the city lists and that aren't prepared, of one issuer or of all."""
+    found = await db.rows(
+        """SELECT e.id FROM expected_documents e LEFT JOIN documents d ON d.id = e.id
+           WHERE d.id IS NULL AND (%s::text IS NULL OR e.issuer = %s) ORDER BY e.id""",
+        issuer,
+        issuer,
+    )
+    return [d["id"] for d in found]
 
 
 async def run_library(run_pk: int) -> list[dict]:
@@ -105,7 +123,11 @@ async def rule_for(run_pk: int, bank: str, today: date) -> BankRule:
     library = await run_library(run_pk)
     if not library:  # nothing is loaded yet, which is not the same as "this bank has no rules"
         return BankRule(bank=bank, unread=["the bank's documents"])
-    return bank_rule(bank, library, today)
+    rule = bank_rule(bank, library, today)
+    # A missing circular could change everything, so a bank's rules count only when all its documents are read.
+    here = {d["id"] for d in library}
+    rule.unread += [i for i in await missing_documents(bank) if i not in here]
+    return rule
 
 
 async def readable_by(run_pk: int | None, bank: str, today: date) -> list[dict]:

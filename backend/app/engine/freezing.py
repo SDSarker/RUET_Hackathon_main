@@ -24,13 +24,30 @@ def needs_police(case: CaseFile, bank: str, limit: int | None, amount: int) -> b
     return (limit is not None and amount > limit) or (bank in case.state.need_police)
 
 
-def choose_terms(case: CaseFile, rule: BankRule, amount: int, account: str) -> FreezeTerms | None:
-    """An ordinary freeze when its proof is complete or nothing else exists, otherwise a temporary one."""
-    permanent = rule.permanent
-    if permanent and rule.temporary:
-        police = "POLICE_REPORT" in permanent.proofs or needs_police(case, rule.bank, permanent.police_report_above, amount)
-        return permanent if not police or police_file(case, account) else rule.temporary
-    return permanent or rule.temporary
+def missing_proof(case: CaseFile, terms: FreezeTerms, bank: str, amount: int, account: str) -> set[str]:
+    """What these terms want from the caller and we don't have."""
+    wanted = {"STATEMENT"} if "STATEMENT" in terms.proofs or bank in case.state.need_all_proof else set()
+    if "POLICE_REPORT" in terms.proofs or needs_police(case, bank, terms.police_report_above, amount):
+        wanted.add("POLICE_REPORT")
+    have = {"STATEMENT": case.statement(), "POLICE_REPORT": police_file(case, account)}
+    return {proof for proof in wanted if not have[proof]}
+
+
+def choose_terms(case: CaseFile, rule: BankRule, amount: int, account: str, now: bool = True) -> FreezeTerms | None:
+    """An ordinary freeze when its proof is complete or nothing else exists, otherwise a temporary one.
+
+    With `now`, a temporary freeze whose proof is complete is better than waiting for any proof of the
+    ordinary one. Without it, only a police report is worth avoiding: a statement comes soon enough.
+    """
+    permanent, temporary = rule.permanent, rule.temporary
+    if not permanent or not temporary:
+        return permanent or temporary
+    missing = missing_proof(case, permanent, rule.bank, amount, account)
+    if "POLICE_REPORT" in missing:
+        return temporary
+    if missing and now and not missing_proof(case, temporary, rule.bank, amount, account):
+        return temporary
+    return permanent
 
 
 def proof_for(case: CaseFile, proofs: list[str], account: str, refs: list[str], police: bool) -> list[str] | None:
@@ -203,7 +220,7 @@ async def _confirm(case: CaseFile, held: dict, refs: list[str]) -> bool:
         terms, proofs = rule.temporary, rule.temporary.confirm_proofs or rule.temporary.proofs
         limit = terms.confirm_police_report_above
     else:  # a permanent freeze whose rule changed: it must meet the new one
-        terms = choose_terms(case, rule, amount, account) or rule.permanent or rule.temporary
+        terms = choose_terms(case, rule, amount, account, now=False)
         proofs, limit = (terms.proofs, terms.police_report_above) if terms else ([], None)
     if terms is None:
         return False

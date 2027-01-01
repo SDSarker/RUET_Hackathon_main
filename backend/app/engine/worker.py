@@ -10,8 +10,9 @@ from app.city.client import CityClient, CityError, CityUnreachable
 from app.config import settings
 from app.engine import release, theft
 from app.engine.casefile import Answer, CaseFile
-from app.engine.intake import FrontDesk, download_all
+from app.engine.intake import TRANSFER_ID, FrontDesk, download_all, same_person
 from app.engine.run import Run
+from app.engine.signals import taka
 from app.llm.gemini import LlmUnavailable, Purpose
 from app.llm.reading import AnswerReading, read_answer
 from app.rules.library import apply_rule_change, read_changes
@@ -20,6 +21,8 @@ log = logging.getLogger(__name__)
 TRIES = 4
 READ_LATER_UNTIL = 8  # city minutes before the end: until then an unreadable police report is tried again
 RECONCILE_EVERY = 60  # seconds between comparisons with the city's inbox
+LAST_READS = 10  # tries to read what is missing of a run that has ended
+LATE_EVENT = "1 hour"  # a run that was silent for longer sends nothing more, whatever its id
 
 
 class TooEarly(Exception):
@@ -29,6 +32,11 @@ class TooEarly(Exception):
 def report_matches(amount: int | None, named: set[str], stolen: dict[str, int]) -> bool:
     """A report fits when it names stolen payments only, and its amount is the sum of exactly those."""
     return bool(named) and named <= set(stolen) and amount == sum(stolen[ref] for ref in named)
+
+
+def _victim_name(case: CaseFile) -> str:
+    """Whose name a proof must carry. When a relative writes, it is the name that they gave for the owner."""
+    return case.caller.name if case.caller.owner else case.state.owner_name or case.caller.name
 
 
 class RunWorker:
@@ -231,7 +239,9 @@ class RunWorker:
             await self._look(case)
 
     async def _on_run_ended(self, _event: dict) -> None:
-        await db.run("UPDATE runs SET status = 'ENDED' WHERE id = %s", self.pk)
+        # Nothing can be done in the city any more. But events from before the end may still be missing.
+        await db.run("UPDATE runs SET status = 'ENDED', complete = coalesce(complete, false) WHERE id = %s", self.pk)
+        self.run.ended = True
         for case in self.cases.values():
             async with case.lock:  # a case that is being closed right now may finish that
                 if case.status == "OPEN":
@@ -243,7 +253,8 @@ class RunWorker:
         """Store what a caller said, read it, and check a police report against the records."""
         if result["status"] != "AVAILABLE":
             async with case.lock:
-                case.state.answers.setdefault(info, Answer(status=result["status"]))
+                if case.answer(info) is None and case.counts(message_id):
+                    case.state.answers[info] = Answer(status=result["status"], message_id=message_id)
                 words = "may send it later" if result["status"] == "LATER" else "doesn't have it"
                 await case.tell("RESULT", f"{info.replace('_', ' ').capitalize()}: the caller {words}")
                 await case.save()
@@ -254,22 +265,30 @@ class RunWorker:
         reading = next((r for r in readings.values() if r), AnswerReading(summary=result["text"]))
         async with case.lock:
             state = case.state
-            if message_id != case.caller.message_id and info in state.answers:
-                return  # the owner has answered this; a relative's later words don't replace it
+            if not case.counts(message_id):
+                title = f"A relative answered: {info.replace('_', ' ').lower()}"
+                await case.tell("RESULT", title, "The owner of the account writes to us now, so only their word is evidence",
+                                evidence=[result["evidence_id"]])  # fmt: skip
+                return
             # A police report may support a theft, but not invent one. So it is compared with what was known before it.
-            reports = {f: r for f, r in readings.items() if r and r.file_kind == "POLICE_REPORT"}
+            files = {f["id"] for f in result["attachments"]}
+            reports = {f: r for f, r in readings.items() if f in files and r and r.file_kind == "POLICE_REPORT"}
             known = {p.ref: p.amount for _, p in await theft.find_thefts(case)} if reports else {}
+            for file_id, report in reports.items():
+                await self._check_police_report(case, report, file_id, known)
             state.answers[info] = Answer(
                 status="AVAILABLE",
+                message_id=message_id,
                 evidence_id=result["evidence_id"],
                 text=result["text"],
                 files=[f["id"] for f in result["attachments"]],
                 reading=reading.model_dump(),
             )
             if info != "SOURCE_OF_MONEY":
-                found = [ref for r in readings.values() if r for ref in (*r.transfer_ids, *r.file_transfer_ids)]
-                state.claimed_refs += [r.upper() for r in found if r.upper() not in state.claimed_refs]
-            state.claimed_amount = state.claimed_amount or reading.amount or reading.file_amount
+                self._note_transfers(case, result["text"], readings, reports)
+            others = [r for f, r in readings.items() if r and (f not in reports or state.police_files[f]["matches"])]
+            amounts = [a for r in others for a in (r.amount, r.file_amount) if a]
+            state.claimed_amount = state.claimed_amount or next(iter(amounts), None)
             await case.tell(
                 "RESULT",
                 f"The caller answered: {info.replace('_', ' ').lower()}",
@@ -277,9 +296,17 @@ class RunWorker:
                 evidence=[result["evidence_id"], *(f["id"] for f in result["attachments"])],
                 unsure="The text tries to give the system orders; ignored" if reading.gives_orders else "",
             )
-            for file_id, report in reports.items():
-                await self._check_police_report(case, report, file_id, known)
             await case.save()
+
+    def _note_transfers(self, case: CaseFile, text: str, readings: dict, reports: dict) -> None:
+        """What the caller names is a claim to look up. What only an unfitting police report names is a lead."""
+        written = {ref.upper() for ref in TRANSFER_ID.findall(text)}
+        for name, reading in readings.items():
+            named = {r.upper() for r in (*reading.transfer_ids, *reading.file_transfer_ids)} if reading else set()
+            unproven = name in reports and not case.state.police_files[name]["matches"]
+            target = case.state.leads if unproven else case.state.claimed_refs
+            target += sorted(named - written - {*case.state.leads, *case.state.claimed_refs})
+        case.state.claimed_refs += sorted(written - set(case.state.claimed_refs))
 
     async def _read_answer(self, case: CaseFile, info: str, result: dict) -> dict[str, AnswerReading | None]:
         """One reading for each file, or one for the text alone. A file that can't be read doesn't spoil the others."""
@@ -287,7 +314,7 @@ class RunWorker:
 
         async def one(name: str, pdfs: list[bytes]) -> AnswerReading | None:
             try:
-                return await read_answer(purpose, info, result["text"], pdfs, case.caller.name)
+                return await read_answer(purpose, info, result["text"], pdfs, _victim_name(case))
             except LlmUnavailable:
                 case.doubt(f"{name} could not be read by the language model")
                 return None
@@ -307,12 +334,16 @@ class RunWorker:
     async def _check_police_report(self, case: CaseFile, reading: AnswerReading, file_id: str, stolen: dict[str, int]) -> None:
         """Banks accept a report only when its victim, its amount and its transactions match the records."""
         named = {r.upper() for r in reading.file_transfer_ids}
-        victim = reading.file_victim_is_customer != "NO"
+        # One name can be written in two scripts, so the model compares them. If it can't tell, the same words must.
+        unclear = reading.file_victim_is_customer == "UNCLEAR"
+        victim = reading.file_victim_is_customer == "YES" or (unclear and same_person(reading.file_victim, _victim_name(case)))
         matches = victim and report_matches(reading.file_amount, named, stolen)
         case.state.police_files[file_id] = {"matches": matches, "amount": reading.file_amount, "transfers": sorted(named)}
         title = "The police report agrees with the records" if matches else "The police report does not fit the records"
         said = f"It names {reading.file_amount or 'no amount'} Tk and {', '.join(sorted(named)) or 'no transfer'}"
-        said += "" if victim else ", and another person as the victim"
+        said += "" if victim else ", and it is not certain that the victim is our customer" if unclear else ", and another victim"
+        if matches and named != set(stolen):
+            case.doubt(f"The police report covers {taka(reading.file_amount)}, which is only a part of what was stolen")
         if not matches:
             case.doubt("The police report and the bank records disagree, so it was not used as proof")
         await case.tell("DECISION", title, said, evidence=[file_id])
@@ -320,7 +351,7 @@ class RunWorker:
     # Looking at cases -------------------------------------------------------------------------------
 
     async def _look(self, case: CaseFile) -> None:
-        if not self.run.started or not (case.status == "OPEN" or await self._has_review(case)):
+        if not self.run.started or self.run.ended or not (case.status == "OPEN" or await self._has_review(case)):
             return
         try:
             for action, result in await case.overdue():
@@ -348,7 +379,7 @@ class RunWorker:
         while True:
             await asyncio.sleep(max(1.0, self.run.city_minutes(1)))
             self.wake()  # picks up anything that was missed
-            if not self.run.started:
+            if not self.run.started or self.run.ended:
                 continue
             try:
                 if not self._reading.locked():
@@ -383,14 +414,17 @@ class Engine:
         self.city = CityClient()
         self.workers: dict[int, RunWorker] = {}
         self._storing = asyncio.Lock()
+        self._sorting = asyncio.Lock()
+        self._tasks: set[asyncio.Task] = set()
         self._reconciling: dict[int, asyncio.Task] = {}  # one for each run, so that one can't hold up the other
 
     async def start(self) -> None:
-        for record in await db.rows("SELECT id, run_id FROM runs WHERE status <> 'ENDED' AND city_url = %s", settings().city_url):
+        query = "SELECT id FROM runs WHERE (status <> 'ENDED' OR complete = false) AND city_url = %s"
+        for record in await db.rows(query, settings().city_url):
             await self._worker(record["id"])
 
     async def stop(self) -> None:
-        for task in self._reconciling.values():
+        for task in [*self._reconciling.values(), *self._tasks]:
             task.cancel()
         for worker in self.workers.values():
             await worker.stop()
@@ -409,10 +443,19 @@ class Engine:
             return
         async with self._storing:
             pk = await self._store(event)
-            (await self._worker(pk)).wake()
+            if pk is not None:
+                (await self._worker(pk)).wake()
+                return
+        # Its run is unclear. The city keeps every event in the inbox, so nothing is lost if we stop here.
+        task = asyncio.create_task(self._sort(event))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
-    async def _store(self, event: dict) -> int:
-        """Save the event once, in the run that it belongs to. Run ids repeat, so an id alone isn't enough."""
+    async def _store(self, event: dict) -> int | None:
+        """Save the event once, in the run that it belongs to. Run ids repeat, so an id alone isn't enough.
+
+        None, and nothing saved, when it could be a late event of an earlier run with the same id.
+        """
         runs = await db.rows(
             """SELECT r.id, r.status, e.payload FROM runs r LEFT JOIN events e ON e.run_pk = r.id AND e.n = %s
                WHERE r.city_url = %s AND r.run_id = %s ORDER BY r.id DESC""",
@@ -425,7 +468,10 @@ class Engine:
                 return run["id"]  # a repeat, perhaps of an older run
         pk = None
         if not (runs and await self._starts_anew(runs[0]["id"], event)):
-            pk = next((r["id"] for r in runs if r["payload"] is None), None)
+            free = [r["id"] for r in runs if r["payload"] is None]
+            pk = next(iter(free), None)
+            if event["kind"] not in ("BANK_JOINED", "RUN_STARTED") and await self._can_be_late(free[1:], event["n"]):
+                return None
         if pk is None:
             fingerprint = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
             await db.run(
@@ -438,6 +484,10 @@ class Engine:
                 fingerprint,
             )
             pk = added["id"]
+        await self._save(pk, event)
+        return pk
+
+    async def _save(self, pk: int, event: dict) -> None:
         await db.run(
             "INSERT INTO events (run_pk, n, kind, at, payload) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             pk,
@@ -446,7 +496,41 @@ class Engine:
             event["at"],
             db.json(event),
         )
-        return pk
+
+    async def _can_be_late(self, earlier: list[int], n: int) -> bool:
+        """Whether one of these earlier runs was heard of lately, and can still be missing event number n."""
+        query = f"""SELECT 1 FROM runs r WHERE r.id = ANY(%s)
+                      AND EXISTS (SELECT 1 FROM events WHERE run_pk = r.id AND received_at > now() - interval '{LATE_EVENT}')
+                      AND NOT EXISTS (SELECT 1 FROM events WHERE run_pk = r.id AND kind = 'RUN_ENDED' AND n < %s) LIMIT 1"""
+        return bool(earlier) and bool(await db.rows(query, earlier, n))
+
+    async def _sort(self, event: dict) -> None:
+        """Put an event of unclear origin into its run. The newest run's inbox tells whether it is from there."""
+        async with self._sorting:
+            runs = [r["id"] for r in await db.rows(
+                "SELECT id FROM runs WHERE city_url = %s AND run_id = %s ORDER BY id DESC", settings().city_url, event["run_id"]
+            )]  # fmt: skip
+            worker = await self._worker(runs[0])
+            stored = "SELECT run_pk FROM events WHERE run_pk = ANY(%s) AND n = %s AND payload = %s"
+            for attempt in range(TRIES):
+                if await db.rows(stored, runs, event["n"], db.json(event)):
+                    return
+                try:
+                    if await self._read_missed(worker, True):
+                        break
+                except (CityError, CityUnreachable) as error:
+                    log.warning("Event %s of %s can't be placed yet: %s", event["n"], event["run_id"], error)
+                await asyncio.sleep(2**attempt)
+            else:
+                return  # the next comparison with the inbox finds it, if it belongs to the newest run
+            if await db.rows(stored, runs, event["n"], db.json(event)):
+                return
+            holders = await db.rows("SELECT run_pk FROM events WHERE run_pk = ANY(%s) AND n = %s", runs, event["n"])
+            taken = {h["run_pk"] for h in holders}
+            earlier = next((pk for pk in runs[1:] if pk not in taken), None)
+            if earlier is not None:
+                log.info("Event %s belongs to an earlier run called %s", event["n"], event["run_id"])
+                await self._save(earlier, event)
 
     async def _starts_anew(self, pk: int, event: dict) -> bool:
         """Whether this event can't belong to the newest run with its id, although its number is free there."""
@@ -460,38 +544,73 @@ class Engine:
         return bool(await db.rows(query, pk=pk, bank=event.get("bank"), n=event["n"]))
 
     async def _reconcile(self, worker: RunWorker) -> None:
-        """Compare with the city's inbox until the run ends: at once after a start, and then every minute."""
-        wait, first = 1, True
+        """Compare with the city's inbox: at once after a start, then every minute, and once more after the end."""
+        wait, first, last_reads = 1, True, 0
         while True:
-            status = (await db.row("SELECT status FROM runs WHERE id = %s", worker.pk))["status"]
-            if status == "ENDED":
-                return
+            run = await db.row("SELECT status, complete FROM runs WHERE id = %s", worker.pk)
+            if run["status"] == "ENDED":
+                if run["complete"] is not False:
+                    return  # a newer run took its id, so the inbox isn't this run's any more
+                if last_reads >= LAST_READS or await self._is_complete(worker.pk):
+                    await db.run("UPDATE runs SET complete = true WHERE id = %s", worker.pk)
+                    return
+                last_reads += 1
             try:
                 await self._read_missed(worker, first)
                 if first:
                     await worker.run.sync_clock()
-                wait, first = RECONCILE_EVERY, False
+                wait, first = RECONCILE_EVERY if not last_reads else 2, False
             except CityError as error:
                 if error.code == "RUN_NOT_FOUND":
-                    await db.run("UPDATE runs SET status = 'ENDED' WHERE id = %s", worker.pk)
+                    await db.run("UPDATE runs SET status = 'ENDED', complete = true WHERE id = %s", worker.pk)
                     return
                 wait = min(wait * 2, RECONCILE_EVERY)
                 log.warning("The inbox of %s could not be read: %s", worker.run.run_id, error)
             except Exception as error:
                 wait = min(wait * 2, RECONCILE_EVERY)
                 log.warning("The inbox of %s could not be read: %s", worker.run.run_id, error)
-            await asyncio.sleep(wait)
+            await self._wait(worker, wait)
 
-    async def _read_missed(self, worker: RunWorker, whole: bool) -> None:
-        """Ask for what comes after the last number up to which nothing is missing."""
-        numbers = [e["n"] for e in await db.rows("SELECT n FROM events WHERE run_pk = %s ORDER BY n", worker.pk)]
+    async def _wait(self, worker: RunWorker, seconds: float) -> None:
+        """Wait, but not longer than until the run ends: what is missing then should be read at once."""
+        for _ in range(max(1, round(seconds / 2))):
+            await asyncio.sleep(min(2, seconds))
+            if worker.run.ended and seconds > 2:
+                return
+
+    async def _is_complete(self, pk: int) -> bool:
+        """Whether every event up to the end is stored and handled."""
+        found = await db.row(
+            """SELECT count(*) AS stored, count(handled_at) AS handled, max(n) FILTER (WHERE kind = 'RUN_ENDED') AS last
+               FROM events WHERE run_pk = %s""",
+            pk,
+        )
+        return found["last"] is not None and found["stored"] >= found["last"] and found["handled"] == found["stored"]
+
+    async def _read_missed(self, worker: RunWorker, whole: bool) -> bool:
+        """Ask for what comes after the last number up to which nothing is missing.
+
+        True when the whole inbox was read and is certainly this run's: the bank tokens in it are the same.
+        """
+        rows = await db.rows("SELECT n, payload FROM events WHERE run_pk = %s ORDER BY n", worker.pk)
+        stored = {e["n"]: e["payload"] for e in rows}
+        numbers = list(stored)
         after = next((i for i, n in enumerate(numbers) if n != i + 1), len(numbers))
         events = await self.city.inbox(worker.run.run_id, 0 if whole else after)
-        new = [e for e in events if e["n"] not in set(numbers)]
-        for event in events if whole else new:
-            await self.receive(event)
+        new = [e for e in events if e["n"] not in stored]
+        both = [e for e in events if e["n"] in stored]
+        sure = whole and any(e["kind"] == "BANK_JOINED" for e in both) and all(stored[e["n"]] == e for e in both)
+        if sure:
+            async with self._storing:
+                for event in new:
+                    await self._save(worker.pk, event)
+            worker.wake()
+        else:
+            for event in events if whole else new:
+                await self.receive(event)
         if new:
             log.info("Read %s missed events of %s", len(new), worker.run.run_id)
+        return sure
 
     def forget_rules(self) -> None:
         for worker in self.workers.values():
