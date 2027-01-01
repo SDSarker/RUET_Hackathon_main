@@ -84,6 +84,11 @@ class RunWorker:
                 await getattr(self, f"_on_{event['kind'].lower()}")(event["payload"])
                 error = None
                 break
+            except CityUnreachable as problem:
+                # The city will be back. The event stays unhandled, and the next look takes it again.
+                log.warning("Event %s (%s) waits for the city: %s", event["n"], event["kind"], problem)
+                self._busy.discard(event["n"])
+                return
             except Exception as problem:
                 error = f"{type(problem).__name__}: {problem}"[:500]
                 log.exception("Event %s (%s) failed, try %s", event["n"], event["kind"], attempt + 1)
