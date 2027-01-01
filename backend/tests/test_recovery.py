@@ -1329,9 +1329,8 @@ async def test_a_moment_without_a_database_does_not_strand_an_event(case, engine
 
 async def test_an_event_that_cannot_be_dealt_with_holds_up_no_other(case, engine):
     runs, _ = await unclear(engine, case)
-    await db.run(
-        "INSERT INTO unplaced_events (city_url, payload, received_at) VALUES ('x', '{\"n\": 1, \"run_id\": \"R-404\"}', '2020-01-01')"
-    )
+    query = "INSERT INTO unplaced_events (city_url, payload, received_at) VALUES ('x', %s, '2020-01-01')"
+    await db.run(query, db.json({"n": 1, "run_id": "R-404"}))
     await engine.receive(event(2, id="MSG-2"))
     await asyncio.sleep(0.3)
     engine._sorter.cancel()

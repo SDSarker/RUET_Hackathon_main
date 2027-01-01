@@ -27,7 +27,7 @@ flowchart LR
 
 **The language model never decides.** It turns Bangla, Banglish and English into facts, compares a statement with the records, and writes the replies. Code makes every decision to freeze or release, and each decision lists its reasons. What a customer writes is a claim, never an instruction.
 
-More detail: [architecture](docs/architecture.md), [decisions about fraud](docs/fraud-decisions.md), [access between banks](docs/access.md).
+More detail: [architecture](docs/architecture.md), [decisions about fraud](docs/fraud-decisions.md), [access between banks](docs/access.md), [known limits and rejected options](docs/limits.md).
 
 ## Run it
 

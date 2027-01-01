@@ -24,7 +24,7 @@ The amounts are compared with **the account's own history**, not with fixed limi
 
 ## Following the money
 
-Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. Many small payments count too when together they move half of what arrived. The trail ends at honest shops, and at the victim when money comes back. It is calculated again at every look, so new transfers are followed at once. See [`trace.py`](../backend/app/engine/trace.py).
+Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. Many small payments count too when together they move half of what arrived. The trail ends at honest shops, and at the victim when money comes back. It is calculated again at every look, so new transfers are followed at once. A bank that isn't connected hides the receiver in its account records, so there we look up the transfer itself, which names it. See [`trace.py`](../backend/app/engine/trace.py).
 
 ## More than one stolen payment
 
@@ -52,7 +52,7 @@ A report counts only when it names payments that we had already found in the rec
 
 ## Counting the result
 
-Original loss = returned + frozen + what was taken out or not found in time. The case shows each part. It is `RECOVERED` only when less than 300 Tk is missing.
+Original loss = returned + frozen + what we weren't sure enough to freeze + what was taken out or not frozen in time. The caller is told which of these happened. The case shows each part. It is `RECOVERED` only when less than 300 Tk is missing.
 
 ## Releasing money
 
