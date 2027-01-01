@@ -24,10 +24,10 @@ export function Track({ kind, activity, stopped = false }: { kind: "THEFT" | "RE
   const at = found < 0 ? 1 : found;
   const skipped = (i: number) => kind === "THEFT" && activity.stage === "CLOSED" && i > 0 && i < at;
   return (
-    <ol className="track" aria-label={`Now at: ${stages[at][1]}`}>
+    <ol className="track" aria-label={stopped ? `Stopped when the run ended, not closed. Last step reached: ${stages[at][1]}` : `Now at: ${stages[at][1]}`}>
       {stages.map(([code, label], i) => (
         <li key={code} className={i === at ? (code === "CLOSED" || stopped ? "done" : "now") : i < at && !skipped(i) ? "done" : i < at ? "passed" : ""}
-          aria-current={i === at ? "step" : undefined}>{label}</li>
+          aria-current={i === at && !stopped ? "step" : undefined}>{stopped && code === "CLOSED" ? "Stopped, not closed" : label}</li>
       ))}
     </ol>
   );

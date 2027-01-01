@@ -185,9 +185,20 @@ async def test_a_challenge_keeps_the_points_and_refuses_ones_that_do_not_fit(nig
     assert await send([points[0] | {"was": 9}, *points[1:]]) == 409  # the officer looked at older signs
     assert await send([points[0] | {"name": "INVENTED"}, *points[1:]]) == 409
     assert await send([points[0] | {"points": 99}, *points[1:]]) == 422
+    unchanged = [w | {"points": w["was"]} for w in points]
+    assert await send(unchanged) == 409  # the same points can't give the opposite verdict
+    form["should_be"] = "SUSPECT"
+    assert await send(points) == 409 and await send(unchanged) == 409
+    assert not await db.rows("SELECT 1 FROM corrections")
+    form["should_be"] = "INNOCENT"
+    assert await send([*points, points[0]]) == 409 and await send(points[1:]) == 409  # one twice, or one left out
     assert await send(points) == 201
     kept = await db.row("SELECT reason, points FROM corrections")
     assert kept == {"reason": "I know this customer", "points": points}
+    assert night.city.frozen_in("NB-1") == 40_000 and not night.city.asked("RELEASE_FREEZE")
+    await db.run("UPDATE case_accounts SET role = 'UNCLEAR' WHERE account_id = 'NB-1'")  # and a challenge the other way
+    form["should_be"] = "SUSPECT"
+    assert await send(unchanged) == 201
 
 
 async def test_every_bank_on_a_case_sees_the_rules_but_only_its_own_documents_in_full(night, browser):

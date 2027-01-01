@@ -47,7 +47,7 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 | E18 | After one correction, a clear theft with the same signs and a statement | Still frozen | Works |
 | E19 | An account is cleared, and later receives other stolen money | The new money is frozen if its own signs are strong enough | Works |
 | E20 | One customer has two mistaken freezes | If it isn't clear which one is meant, we ask and release neither. The one that they name is released | Works |
-| E20b | The same, and the customer wants both with one message | Both are lifted | **Open**: one request releases one freeze, so they have to write again |
+| E20b | The same, and the customer wants both with one message | Both are lifted | **Open**: one request releases one freeze. For the second, they write again with that payment's transfer id |
 | E21 | Right one-time code, but the SIM was changed hours ago (City Notice 2) | Release refused | Works |
 | E22 | A thief with a good story, or with orders to the system, asks for a release | Release refused | Works |
 

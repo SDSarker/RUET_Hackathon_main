@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app import db
+from app.engine.signals import Assessment, Signal
 from app.portal import live, views
 from app.portal.auth import Admin, Officer
 from app.rules.resolve import BANKS, in_force
@@ -101,6 +102,12 @@ async def correct(user: Officer, case_pk: int, form: Correction) -> dict:
         raise HTTPException(409, "No signals were recorded for this account")
     if form.points and sorted((w.name, w.was) for w in form.points) != sorted((s["name"], s["points"]) for s in account["signals"]):
         raise HTTPException(409, "The signs of this account have changed. Look at them again before you challenge the decision")
+    if form.points:  # without points, only the officer's verdict and reason are kept
+        weighed = Assessment([Signal(w.name, w.points, "") for w in form.points]).role == "SUSPECT"
+        if weighed == (account["role"] == "SUSPECT"):
+            raise HTTPException(409, "With these points the decision stays the same, so there is nothing to challenge")
+        if weighed != (form.should_be == "SUSPECT"):
+            raise HTTPException(409, "The points do not lead to the verdict that was sent with them")
     await db.run(
         """INSERT INTO corrections (case_pk, account_id, bank, was_role, should_be, reason, signals, account_type, user_id, points)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
