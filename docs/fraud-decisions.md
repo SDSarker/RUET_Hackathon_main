@@ -28,7 +28,7 @@ Only payments that are large next to what arrived carry stolen money on. Otherwi
 
 ## Corrections by officers
 
-When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. A later account of the same type with similar signs gets 3 points less, or more, and the case shows the correction. It changes the balance but can't decide alone: it never counts as one of the two signs.
+When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. The same account gets 5 points less, or more, in a later case. Another account of the same type with similar signs gets 1, so that one customer's story can't stop the freeze of the next clear theft. The case shows the correction. It changes the balance but can't decide alone: it never counts as one of the two signs.
 
 ## Bank rules
 

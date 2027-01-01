@@ -24,7 +24,7 @@ from app.llm.reading import MessageReading
 from app.portal import views
 from app.portal.auth import User
 from app.rules import library
-from tests.builders import NOW
+from tests.builders import NOW, payment
 
 URL = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="TEST_DATABASE_URL is not set")
@@ -407,9 +407,16 @@ async def test_an_old_event_goes_to_its_own_run_and_a_new_token_starts_another(c
     first = await engine._store(event(1, "BANK_JOINED", bank="BCB", token="one"))
     old = event(3, "MESSAGE", id="MSG-1")
     assert first == case.run.pk == await engine._store(old)
+    stopped = []
+
+    class OldWorker:
+        async def stop(self):
+            stopped.append(first)
+
+    engine.workers[first] = OldWorker()
     # Number 2 is still free in the old run, but a bank gets a new token only in a new run.
     second = await engine._store(event(2, "BANK_JOINED", bank="BCB", token="two"))
-    assert second != first
+    assert second != first and stopped == [first]  # it must not act in the new run
     assert await engine._store(event(3, "MESSAGE", id="MSG-7")) == second
     assert await engine._store(old) == first
     await engine.city.close()
@@ -512,3 +519,52 @@ async def test_whoever_opens_a_case_hears_from_us_once(case, monkeypatch):
     await db.run("UPDATE messages SET reply = NULL")
     await desk.acknowledge(case, "MSG-1")
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize(("outcome", "covered"), [("REJECTED", False), ("RECOVERED", True)])
+async def test_only_a_case_that_found_something_covers_a_later_report(case, monkeypatch, outcome, covered):
+    await db.run("UPDATE cases SET status = 'CLOSED', outcome = %s WHERE id = %s", outcome, case.pk)
+    case.status, duplicates = "CLOSED", []
+    desk = FrontDesk(case.run, {case.pk: case})
+
+    async def opened(run, kind, title, state):
+        return case
+
+    async def duplicate(_self, _case, first):
+        duplicates.append(first)
+
+    monkeypatch.setattr(CaseFile, "open", opened)
+    monkeypatch.setattr(FrontDesk, "_close_duplicate", duplicate)
+    customer = {"id": "C-1", "name": "A Person", "accounts": ["BC-1"]}
+    said = MessageReading(kind="THEFT_REPORT", language="ENGLISH", about_own_account=True, summary="")
+    await desk._case_for({"id": "MSG-2", "bank": "BCB", "customer": customer}, said)
+    assert bool(duplicates) is covered
+
+
+@pytest.mark.parametrize(("status", "minutes_left", "closed"), [("LATER", 40, False), ("LATER", 1, True), ("NONE", 40, True)])
+async def test_a_case_stays_open_while_the_caller_still_owes_their_story(case, monkeypatch, status, minutes_left, closed):
+    """The city refuses a release in a closed case, so a quarrel that comes out later could not be undone."""
+    case.state.answers["HOW_IT_HAPPENED"] = casefile.Answer(status=status)
+    finished = []
+
+    async def nothing(*_, **__):
+        return None
+
+    async def thefts(_case):
+        return [("BC-1", payment("TX-1", 5_000, "BC-2", incoming=False))]
+
+    async def follow(*_):
+        return Trace(thefts=set(), victims={"BC-1"}), {}
+
+    async def judge(*_):
+        return {}
+
+    async def finish(*_):
+        finished.append(1)
+
+    for name, stub in {"find_thefts": thefts, "follow": follow, "judge": judge, "_store_trail": nothing, "_finish": finish}.items():
+        monkeypatch.setattr(theft, name, stub)
+    monkeypatch.setattr(CaseFile, "ask", nothing)
+    monkeypatch.setattr(Run, "minutes_left", lambda _self: minutes_left)
+    await theft.advance(case)
+    assert bool(finished) is closed

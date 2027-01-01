@@ -438,6 +438,9 @@ class Engine:
                 fingerprint,
             )
             pk = added["id"]
+            for run in runs:  # the old run must not act in a new run that has the same id
+                if old := self.workers.pop(run["id"], None):
+                    await old.stop()
         await db.run(
             "INSERT INTO events (run_pk, n, kind, at, payload) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             pk,

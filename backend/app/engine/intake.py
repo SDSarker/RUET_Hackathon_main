@@ -156,6 +156,8 @@ class FrontDesk:
         release = reading.kind == "RELEASE_REQUEST"
         verified = {} if release else await self._verified_payments(reporter, reading.transfer_ids)
         same = None if release else self._same_theft(reporter, reading, verified)
+        if same and await self._was_rejected(same):
+            same = None  # we found nothing then. New words deserve a fresh look, not "already covered"
         if same and same.status == "OPEN":
             await self._join(same, reporter, reading, verified)
             return same
@@ -173,6 +175,9 @@ class FrontDesk:
         if same:
             await self._close_duplicate(case, same)
         return case
+
+    async def _was_rejected(self, case: CaseFile) -> bool:
+        return (await db.row("SELECT outcome FROM cases WHERE id = %s", case.pk))["outcome"] == "REJECTED"
 
     async def _verified_payments(self, reporter: Reporter, refs: list[str]) -> dict[str, str]:
         """The named payments that exist, with the account they left. An owner can only name their own."""
