@@ -2,7 +2,7 @@
 
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 
 from app import db
 from app.city.client import CityClient, CityError
@@ -24,7 +24,7 @@ class Run:
     clock_started: datetime | None = None
     connected: set[str] = field(default_factory=set)
     _accounts: dict[str, tuple[float, Account]] = field(default_factory=dict)
-    _rules: dict[str, BankRule] = field(default_factory=dict)
+    _rules: dict[tuple[str, date], BankRule] = field(default_factory=dict)
 
     @classmethod
     async def load(cls, pk: int, city: CityClient) -> "Run":
@@ -87,9 +87,14 @@ class Run:
         self._accounts.pop(account_id, None)
 
     async def rule(self, bank: str) -> BankRule:
-        if bank not in self._rules:
-            self._rules[bank] = await rule_for(self.pk, bank, self.now().date())
-        return self._rules[bank]
+        """The bank's rule as of now. At midnight another document can come into force."""
+        today = self.now().date()
+        if (bank, today) not in self._rules:
+            rule = await rule_for(self.pk, bank, today)
+            if rule.unread:
+                return rule
+            self._rules[bank, today] = rule
+        return self._rules[bank, today]
 
     def forget_rules(self) -> None:
         self._rules.clear()

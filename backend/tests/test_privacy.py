@@ -41,10 +41,10 @@ def test_a_name_joins_reports_only_with_a_fitting_amount_or_as_the_full_name():
 
     def same(name, amount):
         reading = SimpleNamespace(transfer_ids=[], amount=amount, owner_name=name)
-        return desk._same_theft(reporter("Her Son", False), reading) is case
+        return desk._same_theft(reporter("Her Son", False), reading, {}) is case
 
     assert same("Rahima Khatun Begum", 5_000) and same("rahima khatun", None)
     assert not same("Rahima Khatun Begum", None) and not same("Rahima Khatun", 90_000)
     other = SimpleNamespace(transfer_ids=[], amount=5_000, owner_name=None)
     namesake = reporter("C-2", True).model_copy(update={"name": "Rahima Khatun"})
-    assert desk._same_theft(namesake, other) is None
+    assert desk._same_theft(namesake, other, {}) is None

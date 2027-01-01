@@ -13,6 +13,18 @@ from app.engine.records import BANK_BY_PREFIX, bank_of
 from app.portal.auth import User
 
 _ACCOUNT = re.compile(r"\b(?:" + "|".join(BANK_BY_PREFIX) + r")-\d+\b")
+# The bank of the victim who wrote, or else of the first reporter.
+HOME_BANK = """coalesce((SELECT r->>'bank' FROM jsonb_array_elements(c.state->'reporters') WITH ORDINALITY AS x(r, n)
+     WHERE (r->>'owner')::boolean ORDER BY n LIMIT 1), c.state->'reporters'->0->>'bank')"""
+# What another bank's steps are called. Their own titles can carry a name or a suspicion.
+SAFE_TITLES = {
+    "MESSAGE": "A customer of {bank} wrote",
+    "LOOKUP": "{bank} records were checked",
+    "DECISION": "An account at {bank} was assessed",
+    "ACTION": "A request was sent to {bank}",
+    "RESULT": "{bank} answered, or its freeze changed",
+    "ERROR": "A request to {bank} failed",
+}
 HIDDEN_REASON = "Details are kept by the bank concerned"
 
 
@@ -28,11 +40,11 @@ def mask_text(text: str, bank: str | None) -> str:
     return _ACCOUNT.sub(lambda m: mask_account(m.group(), bank), text)
 
 
-async def case_list(user: User, run: int | None, limit: int = 200) -> list[dict]:
+async def case_list(user: User, run: int | None, limit: int = 200, case_pk: int | None = None) -> list[dict]:
     """Newest first. The bank filter is part of the query, so nothing else ever leaves the database."""
     found = await db.rows(
-        """SELECT c.id, c.case_id, c.kind, c.status, c.outcome, c.title, c.banks, c.unsure, c.opened_at, c.closed_at,
-                  c.state->'reporters'->0->>'bank' AS home_bank, r.run_id, r.id AS run, r.status AS run_status,
+        f"""SELECT c.id, c.case_id, c.kind, c.status, c.outcome, c.title, c.banks, c.unsure, c.opened_at, c.closed_at,
+                  {HOME_BANK} AS home_bank, r.run_id, r.id AS run, r.status AS run_status,
                   coalesce((SELECT sum(stolen) FROM case_flows f JOIN case_accounts v ON v.case_pk = f.case_pk
                      AND v.account_id = f.from_account AND v.role = 'VICTIM' WHERE f.case_pk = c.id), 0) AS stolen,
                   coalesce((SELECT sum(amount) FROM freezes f WHERE f.case_pk = c.id
@@ -45,12 +57,15 @@ async def case_list(user: User, run: int | None, limit: int = 200) -> list[dict]
                   coalesce((SELECT sum(cost_usd) FROM llm_calls l WHERE l.case_pk = c.id), 0)::float AS cost_usd
            FROM cases c JOIN runs r ON r.id = c.run_pk
            WHERE (%s::text IS NULL OR %s = ANY(c.banks)) AND (%s::bigint IS NULL OR c.run_pk = %s)
+             AND (%s::bigint IS NULL OR c.id = %s)
            ORDER BY c.id DESC LIMIT %s""",
         user.bank,
         user.bank,
         user.bank,
         run,
         run,
+        case_pk,
+        case_pk,
         limit,
     )
     return [_shape_listed(case, user.bank) for case in found]
@@ -77,7 +92,7 @@ async def case_detail(user: User, case_pk: int) -> dict | None:
     case = await db.row("SELECT * FROM cases WHERE id = %s AND (%s::text IS NULL OR %s = ANY(banks))", case_pk, bank, bank)
     if not case:
         return None
-    listed = next(c for c in await case_list(user, case["run_pk"], 1000) if c["id"] == case_pk)
+    listed = (await case_list(user, None, 1, case_pk))[0]
     home = bank is None or listed["home_bank"] == bank
     cost = await db.row(
         "SELECT coalesce(sum(cost_usd), 0)::float AS usd, count(*) AS calls FROM llm_calls WHERE case_pk = %s", case_pk
@@ -172,7 +187,7 @@ async def _steps(case_pk: int, bank: str | None, home: bool) -> list[dict]:
             continue  # the caller's own words belong to the caller's bank
         if foreign and not home:
             continue
-        step["title"] = mask_text(step["title"], bank)
+        step["title"] = SAFE_TITLES[step["kind"]].format(bank=step["bank"]) if foreign else mask_text(step["title"], bank)
         if foreign or about_caller:
             step |= {"reason": HIDDEN_REASON, "unsure": "", "detail": {}, "evidence": []}
         else:
@@ -212,7 +227,7 @@ async def _freezes(case_pk: int, bank: str | None) -> list[dict]:
 async def _linked(case_pk: int, run_pk: int, bank: str | None) -> list[dict]:
     """Other victims whose money reached the same suspicious account."""
     found = await db.rows(
-        """SELECT c.id, c.case_id, c.title, a.account_id, c.banks, c.state->'reporters'->0->>'bank' AS home_bank
+        f"""SELECT c.id, c.case_id, c.title, a.account_id, c.banks, {HOME_BANK} AS home_bank
            FROM case_accounts mine JOIN case_accounts a ON a.account_id = mine.account_id AND a.case_pk <> mine.case_pk
            JOIN cases c ON c.id = a.case_pk
            WHERE mine.case_pk = %s AND mine.role = 'SUSPECT' AND a.role = 'SUSPECT' AND c.run_pk = %s""",

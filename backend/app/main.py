@@ -6,12 +6,11 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
-from app.city.client import CityClient
 from app.config import settings
 from app.engine.worker import Engine
 from app.portal import auth, routes
@@ -23,17 +22,17 @@ LIBRARY_RETRY = 60  # seconds
 PANELS = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
-async def _load_library(city: CityClient) -> bool:
-    """True when every document is ready. An unreachable city must not keep the panels offline."""
-    try:
-        return await prepare_library(city) == 0
-    except Exception as error:
-        log.warning("The library could not be checked; the documents prepared earlier are used: %s", error)
-        return False
-
-
-async def _keep_loading(city: CityClient) -> None:
-    while not await _load_library(city):
+async def _load_library(engine: Engine) -> None:
+    """Prepare the documents beside the work. Until the first are there, no freeze is decided."""
+    while True:
+        try:
+            if await prepare_library(engine.city) == 0:
+                engine.forget_rules()
+                return
+            log.warning("Some documents could not be prepared")
+        except Exception as error:
+            log.warning("The library could not be checked; the documents prepared earlier are used: %s", error)
+        engine.forget_rules()
         await asyncio.sleep(LIBRARY_RETRY)
 
 
@@ -42,14 +41,12 @@ async def lifespan(app: FastAPI):
     setup_logging()
     await db.open_pool()
     await auth.ensure_admin()
-    app.state.engine = Engine()
-    complete = await _load_library(app.state.engine.city)
-    retries = None if complete else asyncio.create_task(_keep_loading(app.state.engine.city))
-    await app.state.engine.start()
+    engine = app.state.engine = Engine()
+    await engine.start()  # the city's events come first, whatever else is slow
+    library = asyncio.create_task(_load_library(engine))
     yield
-    if retries:
-        retries.cancel()
-    await app.state.engine.stop()
+    library.cancel()
+    await engine.stop()
     await db.close_pool()
 
 
@@ -69,10 +66,17 @@ async def receive_event(request: Request) -> dict:
 
 
 @app.get("/health")
-async def health() -> dict:
-    """Without the banks' documents no freeze has a basis, so the service isn't ready then."""
+async def health(response: Response) -> dict:
+    """Ready means: the database answers, and the banks' documents are there. No freeze has a basis without them."""
     documents = (await db.row("SELECT count(*) AS n FROM documents"))["n"]
+    response.status_code = 200 if documents else 503
     return {"ok": documents > 0, "documents": documents}
+
+
+@app.get("/live")
+async def live() -> dict:
+    """Only that the process answers, and can take events."""
+    return {"ok": True}
 
 
 if PANELS.is_dir():

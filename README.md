@@ -44,7 +44,7 @@ The first start reads the banks' 97 documents once, which takes about a minute. 
 |---|---|
 | Stop | `docker compose stop` |
 | Restart | `docker compose restart service` |
-| Status | `docker compose ps` |
+| Status | `docker compose ps`, or open `/health`: it answers 503 until the banks' documents are loaded |
 | Logs (phone numbers are hidden) | `docker compose logs -f service` |
 
 Restarting during a run is safe. Cases, actions and events are in the database, and the service reads the events that it missed from the city's inbox.
@@ -66,10 +66,11 @@ The tests about restarts, lost answers and privacy need a database of their own,
 
 | Problem | What the service does |
 |---|---|
-| The same event comes twice | Each event is stored once, by run and number |
+| The same event comes twice | Each event is stored once, by run and number. A late repeat of an older run with the same id goes to that run |
+| Events arrive late or in the wrong order | The state of a freeze is always read from the city, never taken from the order of events. The inbox is compared every minute, for each run on its own |
 | A bank is down (503) | The request did not happen, so it is sent again with the same key |
 | A bank gives no answer (504) | It may have worked. We look for the action and ask the banks which requests they received, and only then send it again |
-| Several people report one theft | They join one case. A relative is told only that the report arrived |
+| Several people report one theft | They join one case when the records show the same payment, or the same victim and amount. A relative is told only that the report arrived. Once the owner writes, questions and the result go to the owner |
 | We restart during a run | Open cases continue, and missed events are read from the inbox |
 | A bank changes its rule | The old rule stops counting at once. The new document is read, and freezes under review are confirmed again, in closed cases too. Until it is read, no request cites it |
 | A temporary freeze ends | It is renewed early, until the police report is there |

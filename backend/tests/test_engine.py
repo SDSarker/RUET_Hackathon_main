@@ -1,6 +1,9 @@
+from types import SimpleNamespace
+
+from app.engine.freezing import choose_terms, police_file
 from app.engine.signals import Assessment, Signal, assess
-from app.engine.trace import Trace, outgoing_flows, theft_flow
-from app.rules.model import BankRule
+from app.engine.trace import Trace, origins, outgoing_flows, theft_flow
+from app.rules.model import BankRule, FreezeTerms
 from tests.builders import NOW, account, payment
 
 RULE = BankRule(bank="NEON")
@@ -76,7 +79,7 @@ def test_money_that_comes_back_to_the_victim_is_still_counted_as_taken():
     trace = Trace(thefts={"TX-1"}, victims={"BC-1"})
     for flow in (there, back):
         trace.receive(flow)
-    assert (trace.total, trace.holdings["BC-2"].left, "BC-1" in trace.holdings) == (9_000, 0, False)
+    assert (trace.total, trace.returned, trace.holdings["BC-2"].left, "BC-1" in trace.holdings) == (9_000, 9_000, 0, False)
 
 
 def test_money_is_followed_when_it_leaves_in_many_small_parts():
@@ -90,3 +93,20 @@ def test_one_small_payment_is_still_the_owners_own():
     holder = account(payments=[payment("TX-1", 10_000, "BC-1"), payment("TX-2", 1_000, "DW-1", 5, incoming=False)])
     arrival = theft_flow("BC-1", payment("TX-1", 10_000, holder.id, incoming=False))
     assert outgoing_flows(holder, [arrival]) == []
+
+
+def police_case(report_for, origins_of):
+    files = {"F-1": {"matches": True, "amount": 1, "transfers": report_for}}
+    return SimpleNamespace(state=SimpleNamespace(police_files=files, need_police=[]), origins=origins_of)
+
+
+def test_a_police_report_supports_only_the_money_it_is_about():
+    flows = [("TX-1", "BC-1", "NB-1"), ("TX-2", "BC-1", "NB-2"), ("TX-3", "NB-1", "NB-3")]
+    case = police_case(["TX-1"], origins(flows, {"BC-1"}))
+    assert [bool(police_file(case, a)) for a in ("NB-1", "NB-2", "NB-3")] == [True, False, True]
+
+
+def test_a_rule_that_always_wants_a_police_report_is_still_followed():
+    always = FreezeTerms(cite="DOC", proofs=["POLICE_REPORT"])
+    case = police_case([], {})
+    assert choose_terms(case, BankRule(bank="NEON", permanent=always), 5_000, "NB-1") is always

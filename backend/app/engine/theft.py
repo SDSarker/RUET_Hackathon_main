@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from app import db
 from app.city.client import CityError
 from app.engine import freezing
-from app.engine.casefile import HOLDING, OPEN_ACTIONS, CaseFile
+from app.engine.casefile import HOLDING, OPEN_ACTIONS, CaseFile, reply
 from app.engine.records import CASH, Account, Payment, bank_of
 from app.engine.signals import (
     FREEZE_AT,
@@ -20,7 +20,7 @@ from app.engine.signals import (
     is_working_agent,
     taka,
 )
-from app.engine.trace import Flow, Trace, outgoing_flows, theft_flow
+from app.engine.trace import Flow, Trace, origins, outgoing_flows, theft_flow
 from app.llm.gemini import Purpose
 from app.llm.writing import write_to_caller
 
@@ -33,6 +33,7 @@ MAX_STEPS = 12  # accounts in a row on one trail
 
 async def advance(case: CaseFile) -> None:
     await case.settle_unclear()
+    await case.refresh_freezes()
     ending = case.run.minutes_left() <= CLOSE_BEFORE_END
 
     await _respect_releases(case)
@@ -45,6 +46,7 @@ async def advance(case: CaseFile) -> None:
     trace, accounts = await follow(case, thefts)
     judged = await judge(case, trace, accounts)
     await _store_trail(case, trace, accounts, judged)
+    case.origins = origins([(f.ref, f.from_account, f.to_account) for f in trace.flows], trace.victims)
 
     verdict = not_a_theft(case, thefts, judged)
     if verdict:
@@ -86,8 +88,14 @@ async def _respect_releases(case: CaseFile) -> None:
 
 async def review_after_close(case: CaseFile) -> None:
     """A bank changed its rule after we closed. The city still lets a closed case confirm those freezes."""
+    await case.settle_unclear()
+    await case.refresh_freezes()
+    flows = await db.rows("SELECT ref, from_account, to_account FROM case_flows WHERE case_pk = %s ORDER BY at", case.pk)
+    victims = await db.rows("SELECT account_id FROM case_accounts WHERE case_pk = %s AND role = 'VICTIM'", case.pk)
+    left_victim = {v["account_id"] for v in victims}
+    case.origins = origins([(f["ref"], f["from_account"], f["to_account"]) for f in flows], left_victim)
     refs: dict[str, list[str]] = {}
-    for flow in await db.rows("SELECT ref, to_account FROM case_flows WHERE case_pk = %s ORDER BY at", case.pk):
+    for flow in flows:
         refs.setdefault(flow["to_account"], []).append(flow["ref"])
     await freezing.keep_frozen(case, refs)
 
@@ -461,9 +469,10 @@ async def _ask_for_police_report(case: CaseFile, trace: Trace, judged: dict[str,
             continue
         bank = bank_of(account_id)
         rule = await case.run.rule(bank)
-        limits = [t and (t.police_report_above, t.confirm_police_report_above) for t in (rule.permanent, rule.temporary)]
-        wanted = [x for pair in limits if pair for x in pair if x is not None and holding.left > x]
-        if wanted or bank in case.state.need_police:
+        terms = [t for t in (rule.permanent, rule.temporary) if t]
+        limits = [x for t in terms for x in (t.police_report_above, t.confirm_police_report_above) if x is not None]
+        always = any("POLICE_REPORT" in (*t.proofs, *t.confirm_proofs) for t in terms)
+        if always or any(holding.left > x for x in limits) or bank in case.state.need_police:
             await case.ask("POLICE_REPORT", f"{bank} needs one to keep {taka(holding.left)} frozen for good")
 
 
@@ -498,20 +507,27 @@ THIRD_PARTY_FACTS = [
 
 
 async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -> None:
+    """Close a theft case. Every Taka is accounted for: returned, frozen, taken out, or not found in time."""
+    await case.refresh_freezes()
     held = [f for f in await case.freezes() if f["status"] in HOLDING]
     safe = [f for f in held if f["kind"] == "PERMANENT" and f["status"] == "ACTIVE"]
     for f in held:
         if f not in safe:
             case.doubt(f"The freeze on {f['account_id']} was never made permanent, so it will end by itself")
-    frozen, total = sum(f["amount"] for f in safe), trace.total
-    outcome = "RECOVERED" if frozen >= 0.98 * total else "PARTIAL" if frozen else "LOST"
+    total = trace.total
+    returned = min(trace.returned, total)
+    frozen = min(sum(f["amount"] for f in safe), total - returned)
+    missing = total - returned - frozen
+    saved = returned + frozen
+    outcome = "RECOVERED" if missing < freezing.NOT_WORTH_FREEZING else "PARTIAL" if saved else "LOST"
     facts = [f"{taka(total)} left the account because of a theft or a fraud."]
+    if returned:
+        facts.append(f"{taka(returned)} of it has come back to the account.")
     if frozen:
-        facts.append(f"{taka(min(frozen, total))} of it is now frozen, so nobody can take it out.")
+        facts.append(f"{taka(frozen)} of it is now frozen, so nobody can take it out.")
         facts.append("The banks handle the return of frozen money. We can't promise when.")
-    if outcome != "RECOVERED":
-        gone = "was taken out or could not be frozen in time"
-        facts.append(f"{'The rest' if frozen else 'The money'} {gone}. We are sorry about this.")
+    if missing:
+        facts.append(f"{taka(missing)} was taken out or could not be frozen in time. We are sorry about this.")
     facts.append("They should change their PIN and password, and never share a code with a caller.")
     if not police_or_later(case):
         facts.append("They should file a police report (GD) if they haven't yet.")
@@ -519,7 +535,8 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
     where = "; ".join(f"{taka(f['amount'])} in {f['account_id']} ({f['freeze_id']}, basis {f['basis']})" for f in safe)
     reason = (
         f"{taka(total)} was traced through {len(trace.holdings)} account(s). "
-        f"Frozen for good: {where or 'nothing'}. Taken out as cash: {taka(trace.cashed)}."
+        f"Frozen for good: {where or 'nothing'}. Returned to the victim: {taka(returned)}. "
+        f"Taken out as cash: {taka(trace.cashed)}. Neither frozen nor returned in all: {taka(missing)}."
     )
     evidence = [*(f.ref for f in trace.flows if f.to_account != CASH), *(f["account_id"] for f in safe)]
     await _close(case, outcome, facts, fallback, reason, evidence)
@@ -532,6 +549,7 @@ def police_or_later(case: CaseFile) -> bool:
 
 async def _reject(case: CaseFile, why: str, thefts: list[tuple[str, Payment]]) -> None:
     amount = sum(p.amount for _, p in thefts)
+    await case.refresh_freezes()
     still_held = [f for f in await case.freezes() if f["status"] in HOLDING]
     for held in still_held:
         case.doubt(f"The freeze {held['freeze_id']} on {held['account_id']} was still in place at the end")
@@ -547,11 +565,16 @@ async def _reject(case: CaseFile, why: str, thefts: list[tuple[str, Payment]]) -
 
 
 async def _close(case: CaseFile, outcome: str, facts: list[str], fallback: str, reason: str, evidence: list[str]) -> None:
-    caller = case.state.reporters[0]
+    first, caller = case.state.reporters[0], case.caller
+    neutral = " ".join(THIRD_PARTY_FACTS)
     if not caller.owner:
-        facts, fallback = THIRD_PARTY_FACTS, " ".join(THIRD_PARTY_FACTS)
+        facts, fallback = THIRD_PARTY_FACTS, neutral
     purpose = Purpose("write to caller", case.run.pk, caller.message_id, case.pk)
     message = await write_to_caller(purpose, caller.language, facts, fallback)
+    if caller is not first:
+        # A relative opened the case and the owner wrote later. Only the owner may hear how it ended.
+        await reply(case.run, caller.message_id, message, case.pk)
+        message = await write_to_caller(purpose, first.language, THIRD_PARTY_FACTS, neutral)
     statement = case.statement()
     evidence = list(dict.fromkeys([*evidence, *([statement] if statement else []), *case.state.police_files]))
     unsure = f" Unsure: {'; '.join(case.unsure)}." if case.unsure else ""

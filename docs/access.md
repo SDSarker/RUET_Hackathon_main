@@ -7,6 +7,7 @@ Every request is checked on the server, by [`auth.py`](../backend/app/portal/aut
 | Case, amounts, freezes | yes | yes | yes |
 | Customer's name, messages and the reply | yes | yes | no |
 | Messages from a customer of another bank, such as a relative | yes | only that one arrived | no |
+| Steps about another bank | all | that a step happened, no name or reason | not shown |
 | Transfers between two other banks | all | amount and time, no id | amount and time, no id |
 | Accounts of their own bank | all | number, score and reasons | number, score and reasons |
 | Accounts of other banks | all | last two digits, no score | last two digits, no score |

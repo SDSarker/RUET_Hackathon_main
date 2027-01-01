@@ -10,7 +10,7 @@ from app.city.client import CityClient, CityError, CityUnreachable
 from app.config import settings
 from app.engine import release, theft
 from app.engine.casefile import Answer, CaseFile
-from app.engine.intake import FrontDesk
+from app.engine.intake import FrontDesk, download_all
 from app.engine.run import Run
 from app.llm.gemini import LlmUnavailable, Purpose
 from app.llm.reading import AnswerReading, read_answer
@@ -18,6 +18,11 @@ from app.rules.library import apply_rule_change, read_changes
 
 log = logging.getLogger(__name__)
 TRIES = 4
+RECONCILE_EVERY = 60  # seconds between comparisons with the city's inbox
+
+
+class TooEarly(Exception):
+    """An event that needs another one which hasn't been handled yet."""
 
 
 def report_matches(amount: int | None, named: set[str], stolen: dict[str, int]) -> bool:
@@ -90,12 +95,16 @@ class RunWorker:
                 await getattr(self, f"_on_{event['kind'].lower()}")(event["payload"])
                 error = None
                 break
-            except CityUnreachable as problem:
-                # The city will be back. The event stays unhandled, and the next look takes it again.
+            except (CityUnreachable, TooEarly) as problem:
+                # This will pass. The event stays unhandled, and the next look takes it again.
                 log.warning("Event %s (%s) waits for the city: %s", event["n"], event["kind"], problem)
                 self._busy.discard(event["n"])
                 return
             except Exception as problem:
+                if isinstance(problem, CityError) and problem.status >= 500 and attempt == TRIES - 1:
+                    log.warning("Event %s (%s) waits for the city: %s", event["n"], event["kind"], problem)
+                    self._busy.discard(event["n"])
+                    return
                 error = f"{type(problem).__name__}: {problem}"[:500]
                 log.exception("Event %s (%s) failed, try %s", event["n"], event["kind"], attempt + 1)
                 await asyncio.sleep(2**attempt)
@@ -144,7 +153,7 @@ class RunWorker:
     async def _use_result(self, case: CaseFile, action: dict, result: dict) -> None:
         """A caller's words are read before the action counts as done, so nobody decides without them."""
         if action["type"] == "ASK_CALLER" and action["status"] != "DONE":
-            await self._use_answer(case, action["request"]["info"], result)
+            await self._use_answer(case, action["request"]["info"], result, action["request"]["message_id"])
         async with case.lock:
             await case.finish(action, result)
             await case.save()
@@ -161,9 +170,15 @@ class RunWorker:
     async def _on_caller_update(self, event: dict) -> None:
         message = await db.row("SELECT case_pk FROM messages WHERE run_pk = %s AND id = %s", self.pk, event["message_id"])
         case = self.cases.get(message["case_pk"]) if message else None
+        if case is None and not await self._is_answered(event["message_id"]):
+            raise TooEarly(f"{event['message_id']} has no case yet")
         if case:
-            await self._use_answer(case, event["info"], event | {"status": "AVAILABLE"})
+            await self._use_answer(case, event["info"], event | {"status": "AVAILABLE"}, event["message_id"])
             await self._look(case)
+
+    async def _is_answered(self, message_id: str) -> bool:
+        query = "SELECT 1 FROM messages WHERE run_pk = %s AND id = %s AND reply IS NOT NULL"
+        return await db.row(query, self.pk, message_id) is not None
 
     async def _on_transfer_seen(self, event: dict) -> None:
         self.run.forget(event["account_id"])
@@ -199,27 +214,30 @@ class RunWorker:
                 self.run.forget_rules()
 
     async def _freeze_changed(self, freeze_id: str, status: str, title: str) -> None:
-        freeze = await db.row(
-            "UPDATE freezes SET status = %s WHERE run_pk = %s AND freeze_id = %s RETURNING *",
-            status,
-            self.pk,
-            freeze_id,
-        )
+        """An event can be late or repeated, so the city's state now is what gets stored.
+
+        Without a row, the result of the freeze request isn't here yet. It reads the same state then.
+        """
+        freeze = await db.row("SELECT * FROM freezes WHERE run_pk = %s AND freeze_id = %s", self.pk, freeze_id)
         if freeze:
             case = self.cases[freeze["case_pk"]]
-            self.run.forget(freeze["account_id"])
+            async with case.lock:
+                now = await case.refresh_freeze(freeze)
+            if now != status:
+                return  # old news: the freeze was confirmed or released since
             await case.tell("RESULT", title, f"Freeze {freeze_id} on {freeze['account_id']}", bank=freeze["bank"])
             await self._look(case)
 
     async def _on_run_ended(self, _event: dict) -> None:
         await db.run("UPDATE runs SET status = 'ENDED' WHERE id = %s", self.pk)
         for case in self.cases.values():
-            if case.status == "OPEN":
-                await case.leave_unfinished()
+            async with case.lock:  # a case that is being closed right now may finish that
+                if case.status == "OPEN":
+                    await case.leave_unfinished()
 
     # Answers ----------------------------------------------------------------------------------------
 
-    async def _use_answer(self, case: CaseFile, info: str, result: dict) -> None:
+    async def _use_answer(self, case: CaseFile, info: str, result: dict, message_id: str) -> None:
         """Store what a caller said, read it, and check a police report against the records."""
         if result["status"] != "AVAILABLE":
             async with case.lock:
@@ -229,9 +247,14 @@ class RunWorker:
                 await case.save()
             return
         readings = await self._read_answer(case, info, result)
-        reading = readings[0]
+        reading = next((r for r in readings.values() if r), AnswerReading(summary=result["text"]))
         async with case.lock:
             state = case.state
+            if message_id != case.caller.message_id and info in state.answers:
+                return  # the owner has answered this; a relative's later words don't replace it
+            # A police report may support a theft, but not invent one. So it is compared with what was known before it.
+            reports = {f: r for f, r in readings.items() if r and r.file_kind == "POLICE_REPORT"}
+            known = {p.ref: p.amount for _, p in await theft.find_thefts(case)} if reports else {}
             state.answers[info] = Answer(
                 status="AVAILABLE",
                 evidence_id=result["evidence_id"],
@@ -240,7 +263,7 @@ class RunWorker:
                 reading=reading.model_dump(),
             )
             if info != "SOURCE_OF_MONEY":
-                found = [ref for r in readings for ref in (*r.transfer_ids, *r.file_transfer_ids)]
+                found = [ref for r in readings.values() if r for ref in (*r.transfer_ids, *r.file_transfer_ids)]
                 state.claimed_refs += [r.upper() for r in found if r.upper() not in state.claimed_refs]
             state.claimed_amount = state.claimed_amount or reading.amount or reading.file_amount
             await case.tell(
@@ -250,29 +273,42 @@ class RunWorker:
                 evidence=[result["evidence_id"], *(f["id"] for f in result["attachments"])],
                 unsure="The text tries to give the system orders; ignored" if reading.gives_orders else "",
             )
-            for file, one in zip(result["attachments"], readings, strict=False):
-                if one.file_kind == "POLICE_REPORT":
-                    await self._check_police_report(case, one, file["id"])
+            for file_id, report in reports.items():
+                await self._check_police_report(case, report, file_id, known)
             await case.save()
 
-    async def _read_answer(self, case: CaseFile, info: str, result: dict) -> list[AnswerReading]:
-        """One reading for each file, or one for the text alone. Files are judged one by one."""
-        pdfs = [await self.city.download(self.run.run_id, f["url"]) for f in result["attachments"]]
+    async def _read_answer(self, case: CaseFile, info: str, result: dict) -> dict[str, AnswerReading | None]:
+        """One reading for each file, or one for the text alone. A file that can't be read doesn't spoil the others."""
         purpose = Purpose("read answer", self.pk, case.caller.message_id, case.pk)
-        try:
-            return await asyncio.gather(*(read_answer(purpose, info, result["text"], p) for p in [[f] for f in pdfs] or [[]]))
-        except LlmUnavailable:
-            case.doubt(f"The answer about {info.replace('_', ' ').lower()} could not be read by the language model")
-            return [AnswerReading(summary=result["text"])]
 
-    async def _check_police_report(self, case: CaseFile, reading: AnswerReading, file_id: str) -> None:
-        """Banks accept a report only when its amount and its transactions match the records."""
-        stolen = {p.ref: p.amount for _, p in await theft.find_thefts(case)}
+        async def one(name: str, pdfs: list[bytes]) -> AnswerReading | None:
+            try:
+                return await read_answer(purpose, info, result["text"], pdfs, case.caller.name)
+            except LlmUnavailable:
+                case.doubt(f"{name} could not be read by the language model")
+                return None
+
+        files = {}
+        for file in result["attachments"]:
+            pdfs, missing = await download_all(self.run, [file])
+            if missing:
+                case.doubt(missing)
+            else:
+                files[file["id"]] = pdfs
+        readings = dict(zip(files, await asyncio.gather(*(one(f, pdfs) for f, pdfs in files.items())), strict=True))
+        if not any(readings.values()):
+            readings["text"] = await one(f"The answer about {info.replace('_', ' ').lower()}", [])
+        return readings
+
+    async def _check_police_report(self, case: CaseFile, reading: AnswerReading, file_id: str, stolen: dict[str, int]) -> None:
+        """Banks accept a report only when its victim, its amount and its transactions match the records."""
         named = {r.upper() for r in reading.file_transfer_ids}
-        matches = report_matches(reading.file_amount, named, stolen)
+        victim = reading.file_victim_is_customer != "NO"
+        matches = victim and report_matches(reading.file_amount, named, stolen)
         case.state.police_files[file_id] = {"matches": matches, "amount": reading.file_amount, "transfers": sorted(named)}
         title = "The police report agrees with the records" if matches else "The police report does not fit the records"
         said = f"It names {reading.file_amount or 'no amount'} Tk and {', '.join(sorted(named)) or 'no transfer'}"
+        said += "" if victim else ", and another person as the victim"
         if not matches:
             case.doubt("The police report and the bank records disagree, so it was not used as proof")
         await case.tell("DECISION", title, said, evidence=[file_id])
@@ -289,6 +325,8 @@ class RunWorker:
             log.warning("%s: late results could not be read: %s", case.case_id, error)
         async with case.lock:
             try:
+                if case.status == "UNFINISHED":
+                    return
                 if case.status != "OPEN":
                     await theft.review_after_close(case)
                 elif case.kind == "THEFT":
@@ -341,16 +379,15 @@ class Engine:
         self.city = CityClient()
         self.workers: dict[int, RunWorker] = {}
         self._storing = asyncio.Lock()
-        self._catching_up: asyncio.Task | None = None
+        self._reconciling: dict[int, asyncio.Task] = {}  # one for each run, so that one can't hold up the other
 
     async def start(self) -> None:
         for record in await db.rows("SELECT id, run_id FROM runs WHERE status <> 'ENDED' AND city_url = %s", settings().city_url):
             await self._worker(record["id"])
-        self._catching_up = asyncio.create_task(self.catch_up())
 
     async def stop(self) -> None:
-        if self._catching_up:
-            self._catching_up.cancel()
+        for task in self._reconciling.values():
+            task.cancel()
         for worker in self.workers.values():
             await worker.stop()
         await self.city.close()
@@ -359,6 +396,7 @@ class Engine:
         if pk not in self.workers:
             self.workers[pk] = RunWorker(pk, self.city)
             await self.workers[pk].start()
+            self._reconciling[pk] = asyncio.create_task(self._reconcile(self.workers[pk]))
         return self.workers[pk]
 
     async def receive(self, event: dict) -> None:
@@ -370,33 +408,32 @@ class Engine:
             (await self._worker(pk)).wake()
 
     async def _store(self, event: dict) -> int:
-        """Save the event once. The same number with other content means a new run that reuses an old id."""
-        latest = await db.row(
-            """SELECT r.id, e.payload FROM runs r LEFT JOIN events e ON e.run_pk = r.id AND e.n = %s
-               WHERE r.city_url = %s AND r.run_id = %s ORDER BY r.id DESC LIMIT 1""",
+        """Save the event once, in the run that it belongs to. Run ids repeat, so an id alone isn't enough."""
+        runs = await db.rows(
+            """SELECT r.id, r.status, e.payload FROM runs r LEFT JOIN events e ON e.run_pk = r.id AND e.n = %s
+               WHERE r.city_url = %s AND r.run_id = %s ORDER BY r.id DESC""",
             event["n"],
             settings().city_url,
             event["run_id"],
         )
-        if latest and latest["payload"] == event:
-            return latest["id"]
-        if latest and latest["payload"] is None:
-            pk = latest["id"]
-        else:
+        for run in runs:
+            if run["payload"] == event:
+                return run["id"]  # a repeat, perhaps of an older run
+        pk = None
+        if not (runs and await self._starts_anew(runs[0]["id"], event)):
+            pk = next((r["id"] for r in runs if r["payload"] is None), None)
+        if pk is None:
             fingerprint = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
             await db.run(
-                "UPDATE runs SET status = 'ENDED' WHERE city_url = %s AND run_id = %s",
+                "UPDATE runs SET status = 'ENDED' WHERE city_url = %s AND run_id = %s", settings().city_url, event["run_id"]
+            )
+            added = await db.row(
+                "INSERT INTO runs (city_url, run_id, fingerprint) VALUES (%s, %s, %s) RETURNING id",
                 settings().city_url,
                 event["run_id"],
+                fingerprint,
             )
-            pk = (
-                await db.row(
-                    "INSERT INTO runs (city_url, run_id, fingerprint) VALUES (%s, %s, %s) RETURNING id",
-                    settings().city_url,
-                    event["run_id"],
-                    fingerprint,
-                )
-            )["id"]
+            pk = added["id"]
         await db.run(
             "INSERT INTO events (run_pk, n, kind, at, payload) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             pk,
@@ -407,24 +444,51 @@ class Engine:
         )
         return pk
 
-    async def catch_up(self) -> None:
-        """After a restart, read every event that arrived while we were away."""
-        for worker in list(self.workers.values()):
-            for attempt in range(5):
-                try:
-                    await self._read_missed(worker)
-                    await worker.run.sync_clock()
-                    break
-                except (CityUnreachable, CityError) as error:
-                    if isinstance(error, CityError) and error.code == "RUN_NOT_FOUND":
-                        await db.run("UPDATE runs SET status = 'ENDED' WHERE id = %s", worker.pk)
-                        break
-                    log.warning("Catching up failed, trying again: %s", error)
-                    await asyncio.sleep(2**attempt)
+    async def _starts_anew(self, pk: int, event: dict) -> bool:
+        """Whether this event can't belong to the newest run with its id, although its number is free there."""
+        if event["kind"] == "RUN_STARTED":
+            same = "kind = 'RUN_STARTED'"
+        elif event["kind"] == "BANK_JOINED":  # each run gives a bank a new token
+            same = "kind = 'BANK_JOINED' AND payload->>'bank' = %(bank)s"
+        else:  # nothing comes after the end
+            same = "kind = 'RUN_ENDED' AND n < %(n)s"
+        query = f"SELECT 1 FROM events WHERE run_pk = %(pk)s AND {same} LIMIT 1"
+        return bool(await db.rows(query, pk=pk, bank=event.get("bank"), n=event["n"]))
 
-    async def _read_missed(self, worker: RunWorker) -> None:
-        last = await db.row("SELECT coalesce(max(n), 0) AS n FROM events WHERE run_pk = %s", worker.pk)
-        events = await self.city.inbox(worker.run.run_id, 0)
-        for event in events:
+    async def _reconcile(self, worker: RunWorker) -> None:
+        """Compare with the city's inbox until the run ends: at once after a start, and then every minute."""
+        wait, first = 1, True
+        while True:
+            status = (await db.row("SELECT status FROM runs WHERE id = %s", worker.pk))["status"]
+            if status == "ENDED":
+                return
+            try:
+                await self._read_missed(worker, first)
+                if first:
+                    await worker.run.sync_clock()
+                wait, first = RECONCILE_EVERY, False
+            except CityError as error:
+                if error.code == "RUN_NOT_FOUND":
+                    await db.run("UPDATE runs SET status = 'ENDED' WHERE id = %s", worker.pk)
+                    return
+                wait = min(wait * 2, RECONCILE_EVERY)
+                log.warning("The inbox of %s could not be read: %s", worker.run.run_id, error)
+            except Exception as error:
+                wait = min(wait * 2, RECONCILE_EVERY)
+                log.warning("The inbox of %s could not be read: %s", worker.run.run_id, error)
+            await asyncio.sleep(wait)
+
+    async def _read_missed(self, worker: RunWorker, whole: bool) -> None:
+        """Ask for what comes after the last number up to which nothing is missing."""
+        numbers = [e["n"] for e in await db.rows("SELECT n FROM events WHERE run_pk = %s ORDER BY n", worker.pk)]
+        after = next((i for i, n in enumerate(numbers) if n != i + 1), len(numbers))
+        events = await self.city.inbox(worker.run.run_id, 0 if whole else after)
+        new = [e for e in events if e["n"] not in set(numbers)]
+        for event in events if whole else new:
             await self.receive(event)
-        log.info("Caught up with %s: %s new events", worker.run.run_id, sum(e["n"] > last["n"] for e in events))
+        if new:
+            log.info("Read %s missed events of %s", len(new), worker.run.run_id)
+
+    def forget_rules(self) -> None:
+        for worker in self.workers.values():
+            worker.run.forget_rules()

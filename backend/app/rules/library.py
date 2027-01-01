@@ -102,7 +102,10 @@ async def run_library(run_pk: int) -> list[dict]:
 
 
 async def rule_for(run_pk: int, bank: str, today: date) -> BankRule:
-    return bank_rule(bank, await run_library(run_pk), today)
+    library = await run_library(run_pk)
+    if not library:  # nothing is loaded yet, which is not the same as "this bank has no rules"
+        return BankRule(bank=bank, unread=["the bank's documents"])
+    return bank_rule(bank, library, today)
 
 
 async def readable_by(run_pk: int | None, bank: str, today: date) -> list[dict]:
