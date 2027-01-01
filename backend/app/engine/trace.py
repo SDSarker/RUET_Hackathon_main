@@ -1,0 +1,101 @@
+"""Follows stolen money from account to account, using only the transfer records."""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from app.engine.records import CASH, Account, Payment, bank_of
+
+# Below this share of the stolen money, an outgoing payment is treated as the owner's own spending.
+CARRIES_SHARE = 0.2
+
+
+@dataclass
+class Flow:
+    """A transfer and the part of it that is stolen money."""
+
+    ref: str
+    from_account: str
+    to_account: str
+    amount: int
+    stolen: int
+    at: datetime
+
+    @property
+    def to_bank(self) -> str:
+        return CASH if self.to_account == CASH else bank_of(self.to_account)
+
+
+@dataclass
+class Holding:
+    """Stolen money in one account."""
+
+    arrived: int = 0
+    left: int = 0
+    refs: list[str] = field(default_factory=list)  # the transfers that brought it: the trace
+    first_at: datetime | None = None
+
+
+@dataclass
+class Trace:
+    flows: list[Flow] = field(default_factory=list)
+    holdings: dict[str, Holding] = field(default_factory=dict)
+
+    @property
+    def total(self) -> int:
+        """What was taken from the victim."""
+        sources = {f.to_account for f in self.flows}
+        return sum(f.stolen for f in self.flows if f.from_account not in sources)
+
+    @property
+    def cashed(self) -> int:
+        return sum(f.stolen for f in self.flows if f.to_account == CASH)
+
+    def receive(self, flow: Flow) -> None:
+        self.flows.append(flow)
+        if flow.to_account == CASH:
+            return
+        holding = self.holdings.setdefault(flow.to_account, Holding())
+        holding.arrived += flow.stolen
+        holding.left += flow.stolen
+        holding.refs.append(flow.ref)
+        holding.first_at = min(filter(None, (holding.first_at, flow.at)))
+
+
+def outgoing_flows(account: Account, arrivals: list[Flow]) -> list[Flow]:
+    """Which later payments of this account carried the stolen money on.
+
+    A payment carries stolen money when it is large next to what arrived, or larger than what the
+    account can have had of its own. Small everyday payments are the owner's own money. Without
+    this, a grocer who sold a bag of rice to a criminal would be treated as part of the theft.
+    """
+    stolen_refs = {flow.ref for flow in arrivals}
+    amounts = {flow.ref: flow.stolen for flow in arrivals}
+    left, arrived, flows = 0, 0, []
+    for payment in account.payments:
+        if payment.ref in stolen_refs:
+            left += amounts[payment.ref]
+            arrived += amounts[payment.ref]
+            continue
+        if payment.incoming or left <= 0:
+            continue
+        if payment.amount < CARRIES_SHARE * arrived:
+            continue
+        stolen = min(payment.amount, left)
+        left -= stolen
+        flows.append(
+            Flow(
+                ref=payment.ref,
+                from_account=account.id,
+                to_account=payment.other or f"{payment.other_bank}?",
+                amount=payment.amount,
+                stolen=stolen,
+                at=payment.at,
+            )
+        )
+    return flows
+
+
+def theft_flow(victim: str, payment: Payment) -> Flow:
+    return Flow(
+        payment.ref, victim, payment.other or f"{payment.other_bank}?", payment.amount, payment.amount, payment.at
+    )

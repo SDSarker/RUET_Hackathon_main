@@ -1,0 +1,142 @@
+"""Prepares the bank documents once, and answers which rules hold in a run."""
+
+import asyncio
+import io
+import logging
+from datetime import date
+
+from pydantic import BaseModel
+from pypdf import PdfReader
+
+from app import db
+from app.city.client import CityClient
+from app.llm.gemini import LlmUnavailable, Purpose, ask
+from app.rules.model import BankRule, DocumentRule
+from app.rules.resolve import bank_rule, in_force
+
+log = logging.getLogger(__name__)
+SCANNED_BELOW = 200  # a PDF with fewer characters than this is a picture of a page
+
+READ_RULE = """You read one document of a bank and write down its rules about FRAUD FREEZES.
+Use only what the document says. A trace is a transfer that shows the reported money reached the account.
+Rules:
+- Card blocks, dormant accounts, court holds and application holds are not fraud freezes.
+- A document that only tells a story, or only says that another document decides, sets no freeze rules.
+- `permanent` describes an ordinary freeze. `temporary` describes one that ends by itself.
+  Fill only the kind this document describes, and leave the other null.
+- If proof depends on the amount, give the limit in `police_report_above` or `approval_above`,
+  and keep that proof out of `proofs`.
+- If the document gives a limit for one request and says larger sums go in separate requests, use `max_per_request`.
+  If it forbids a second request, use `single_request`.
+- `cite` is the document id that requests must name. It is often this document's own id.
+- If a document changes only hours, a channel or the activity table, leave `permanent` and `temporary` null.
+- A document without any such rule: `sets_freeze_rules` false, and everything else empty."""
+
+READ_SCAN = "Write down the full text of this scanned document, word for word, as plain text."
+
+
+class ScannedText(BaseModel):
+    text: str
+
+
+def pdf_text(pdf: bytes) -> str:
+    return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages)
+
+
+async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose) -> dict:
+    """Turn a document from the city into a row: its text, and its freeze rule if it has one."""
+    body = document["body"]
+    if body is None:
+        pdf = await city.download(run, document["attachment"]["url"])
+        body = pdf_text(pdf)
+        if len(body.strip()) < SCANNED_BELOW:
+            body = (await ask(purpose, READ_SCAN, "The document is attached.", ScannedText, [pdf])).text
+    header = f"Document {document['id']} from {document['issuer']}: {document['title']}"
+    rule = await ask(purpose, READ_RULE, f"{header}\n\n{body}", DocumentRule)
+    return {
+        "id": document["id"],
+        "issuer": document["issuer"],
+        "title": document["title"],
+        "issued": document["issued"],
+        "effective": document["effective"],
+        "replaces": document["replaces"],
+        "body": body,
+        "is_pdf": document["body"] is None,
+        "rule": rule.model_dump() if rule.sets_freeze_rules else None,
+    }
+
+
+async def prepare_library(city: CityClient) -> int:
+    """Download and read every document that isn't prepared yet. Returns how many were added."""
+    known = {d["id"] for d in await db.rows("SELECT id FROM documents")}
+    missing = [d for d in await city.documents() if d["id"] not in known]
+
+    async def add(document: dict) -> bool:
+        try:
+            row = await _prepare(document, city, "", Purpose("prepare document"))
+        except LlmUnavailable:
+            log.error("Document %s could not be prepared; it is tried again on the next start", document["id"])
+            return False
+        await db.run(
+            """INSERT INTO documents (id, issuer, title, issued, effective, replaces, body, is_pdf, rule)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING""",
+            *(row[k] for k in ("id", "issuer", "title", "issued", "effective", "replaces", "body", "is_pdf")),
+            db.json(row["rule"]) if row["rule"] else None,
+        )
+        return True
+
+    return sum(await asyncio.gather(*(add(document) for document in missing)))
+
+
+async def run_library(run_pk: int) -> list[dict]:
+    """The documents as they stand in one run."""
+    documents = {d["id"]: d | {"withdrawn": False} for d in await db.rows("SELECT * FROM documents")}
+    for change in await db.rows("SELECT * FROM run_documents WHERE run_pk = %s", run_pk):
+        if change["document"]:
+            new = change["document"]
+            dates = {k: date.fromisoformat(new[k]) for k in ("issued", "effective")}
+            documents[change["id"]] = new | dates
+        if change["id"] in documents:
+            documents[change["id"]]["withdrawn"] = change["withdrawn"]
+    return list(documents.values())
+
+
+async def rule_for(run_pk: int, bank: str, today: date) -> BankRule:
+    return bank_rule(bank, await run_library(run_pk), today)
+
+
+async def readable_by(run_pk: int | None, bank: str, today: date) -> list[dict]:
+    """Documents in force that may answer a customer of this bank."""
+    documents = await run_library(run_pk or 0)
+    return [d for d in in_force(documents, today) if d["issuer"] in (bank, "CITY")]
+
+
+async def apply_rule_change(run_pk: int, run: str, event: dict, city: CityClient) -> None:
+    """Store a rule change for this run only."""
+    await db.run(
+        """INSERT INTO run_documents (run_pk, id, withdrawn, at) VALUES (%s, %s, true, %s)
+           ON CONFLICT (run_pk, id) DO UPDATE SET withdrawn = true""",
+        run_pk,
+        event["withdrawn"],
+        event["at"],
+    )
+    document = event["document"]
+    try:
+        row = await _prepare(document, city, run, Purpose("read rule change", run_pk))
+    except LlmUnavailable:
+        # The old terms under the new id are the best guess. The bank still checks every request.
+        old = await db.row("SELECT rule FROM documents WHERE id = %s", event["withdrawn"])
+        rule = old["rule"] if old else None
+        for terms in ("permanent", "temporary"):
+            if rule and rule[terms]:
+                rule[terms]["cite"] = document["id"]
+        row = {k: document[k] for k in ("id", "issuer", "title", "issued", "effective", "replaces")}
+        row |= {"body": document["body"] or "", "is_pdf": document["body"] is None, "rule": rule}
+    await db.run(
+        """INSERT INTO run_documents (run_pk, id, document, at) VALUES (%s, %s, %s, %s)
+           ON CONFLICT (run_pk, id) DO UPDATE SET document = EXCLUDED.document""",
+        run_pk,
+        document["id"],
+        db.json(row),
+        event["at"],
+    )

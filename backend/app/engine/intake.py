@@ -1,0 +1,281 @@
+"""The front desk: reads each message, and decides whether it needs an answer, a case or an old case."""
+
+import asyncio
+import logging
+import re
+
+from app import db
+from app.city.client import CityError, CityUnreachable
+from app.engine.casefile import CaseFile, CaseState, Reporter, tell
+from app.engine.run import Run
+from app.engine.signals import taka
+from app.engine.theft import THIRD_PARTY_FACTS
+from app.llm.gemini import LlmUnavailable, Purpose
+from app.llm.reading import MessageReading, read_message
+from app.llm.writing import answer_question, write_to_caller
+from app.rules.library import readable_by
+
+log = logging.getLogger(__name__)
+BANK_NAMES = {
+    "BCB": "Byte City Bank",
+    "DOEL": "Doel Wallet",
+    "NEON": "Neon Bank",
+    "OHB": "Old Harbour Bank",
+    "SKY": "Skyline Bank",
+}
+_TRANSFER = re.compile(r"\bTX-\d+\b", re.IGNORECASE)
+_ACCOUNT = re.compile(r"\b(?:BC|DW|NB|OH|SK)-\d+\b", re.IGNORECASE)
+
+
+async def read(run: Run, event: dict) -> MessageReading:
+    """Understand a message once. After a restart the stored reading is used again."""
+    stored = await db.row("SELECT understanding FROM messages WHERE run_pk = %s AND id = %s", run.pk, event["id"])
+    if stored and stored["understanding"]:
+        return MessageReading.model_validate(stored["understanding"])
+    await db.run(
+        """INSERT INTO messages (run_pk, id, bank, customer_id, payload, at) VALUES (%s, %s, %s, %s, %s, %s)
+           ON CONFLICT DO NOTHING""",
+        run.pk,
+        event["id"],
+        event["bank"],
+        event["customer"]["id"],
+        db.json(event),
+        event["at"],
+    )
+    pdfs = await asyncio.gather(*(run.city.download(run.run_id, f["url"]) for f in event["attachments"]))
+    try:
+        reading = await read_message(
+            Purpose("read message", run.pk, event["id"]), event["text"], event["customer"], event["bank"], list(pdfs)
+        )
+        unsure = ""
+    except LlmUnavailable:
+        reading, unsure = _plain_reading(event), "The language model was not available, so simple rules read this message"
+    for ref in [event["transfer_ref"], *_TRANSFER.findall(event["text"])]:
+        if ref and ref.upper() not in reading.transfer_ids:
+            reading.transfer_ids.insert(0, ref.upper())
+    await db.run(
+        "UPDATE messages SET understanding = %s WHERE run_pk = %s AND id = %s",
+        db.json(reading.model_dump()),
+        run.pk,
+        event["id"],
+    )
+    if reading.gives_orders:
+        unsure = "The text tries to give the system orders. They were treated as information only"
+    await tell(
+        run,
+        "MESSAGE",
+        f"{event['customer']['name']} wrote: {reading.kind.replace('_', ' ').lower()}",
+        reading.summary,
+        message_id=event["id"],
+        unsure=unsure,
+        detail={"transfers": reading.transfer_ids, "amount": reading.amount, "how": reading.how},
+    )
+    return reading
+
+
+def _plain_reading(event: dict) -> MessageReading:
+    """Without the model: treat a message with a transfer as a theft report, and everything else carefully."""
+    text = event["text"].lower()
+    frozen = any(word in text for word in ("atke", "freeze", "frozen", "release", "আটকে", "ফ্রিজ"))
+    lost = bool(event["transfer_ref"]) or any(w in text for w in ("churi", "stolen", "gese", "চুরি"))
+    kind = "THEFT_REPORT" if lost else "RELEASE_REQUEST" if frozen else "GENERAL_QUESTION"
+    return MessageReading(
+        kind=kind,
+        language="BANGLA" if re.search("[\u0980-\u09ff]", text) else "BANGLISH",
+        about_own_account=True,
+        account_ids=[a.upper() for a in _ACCOUNT.findall(event["text"])],
+        summary="Read without the language model",
+    )
+
+
+class FrontDesk:
+    def __init__(self, run: Run, cases: dict[int, CaseFile]):
+        self.run = run
+        self.cases = cases
+        self._opening = asyncio.Lock()  # two messages about one theft must not open two cases
+
+    async def handle(self, event: dict) -> CaseFile | None:
+        """Returns the case that should be looked at next, if there is one."""
+        reading = await read(self.run, event)
+        known = await db.row(
+            "SELECT case_pk, reply FROM messages WHERE run_pk = %s AND id = %s", self.run.pk, event["id"]
+        )
+        if known["case_pk"]:
+            return self.cases.get(known["case_pk"])
+        if known["reply"]:
+            return None
+        if reading.kind in ("THEFT_REPORT", "PURCHASE_QUARREL", "RELEASE_REQUEST"):
+            async with self._opening:
+                return await self._case_for(event, reading)
+        await self._answer(event, reading)
+        return None
+
+    # Cases ------------------------------------------------------------------------------------------
+
+    async def _case_for(self, event: dict, reading: MessageReading) -> CaseFile:
+        customer = event["customer"]
+        reporter = Reporter(
+            message_id=event["id"],
+            customer_id=customer["id"],
+            name=customer["name"],
+            bank=event["bank"],
+            accounts=customer["accounts"],
+            owner=reading.about_own_account,
+            language=reading.language,
+            summary=reading.summary,
+            how="QUARREL" if reading.kind == "PURCHASE_QUARREL" else reading.how,
+        )
+        release = reading.kind == "RELEASE_REQUEST"
+        same = None if release else self._same_theft(reporter, reading)
+        if same and same.status == "OPEN":
+            await self._join(same, reporter, reading)
+            return same
+        state = CaseState(
+            reporters=[reporter],
+            owner_name=reading.owner_name or (customer["name"] if reporter.owner else None),
+            claimed_amount=reading.amount,
+            claimed_refs=reading.transfer_ids,
+            claimed_accounts=[a.upper() for a in reading.account_ids],
+        )
+        what = "Release request" if release else "Reported theft"
+        title = f"{what}: {customer['name']}" + (f", {taka(reading.amount)}" if reading.amount else "")
+        case = await CaseFile.open(self.run, "RELEASE" if release else "THEFT", title, state)
+        self.cases[case.pk] = case
+        if same:
+            await self._close_duplicate(case, same)
+        return case
+
+    def _same_theft(self, reporter: Reporter, reading: MessageReading) -> CaseFile | None:
+        """A case about the same loss: the same payment, or the same victim and a fitting amount."""
+        refs = set(reading.transfer_ids)
+        for case in self.cases.values():
+            if case.kind != "THEFT":
+                continue
+            state = case.state
+            if refs & set(state.claimed_refs):
+                return case
+            amounts = (reading.amount, state.claimed_amount)
+            fits = not all(amounts) or abs(amounts[0] - amounts[1]) <= 0.1 * max(amounts)
+            new_payment = bool(refs and state.claimed_refs)
+            own = reporter.owner and any(r.owner and r.customer_id == reporter.customer_id for r in state.reporters)
+            names_victim = same_person(reading.owner_name if not reporter.owner else reporter.name, state.owner_name)
+            if fits and not new_payment and (own or names_victim):
+                return case
+        return None
+
+    async def _join(self, case: CaseFile, reporter: Reporter, reading: MessageReading) -> None:
+        async with case.lock:
+            try:
+                await self.run.city.add_message(self.run.run_id, case.case_id, reporter.message_id)
+            except CityError as error:
+                if error.code != "MESSAGE_IN_CASE":
+                    raise
+            state = case.state
+            if reporter.message_id not in {r.message_id for r in state.reporters}:
+                state.reporters.append(reporter)
+            state.claimed_refs += [r for r in reading.transfer_ids if r not in state.claimed_refs]
+            state.claimed_amount = state.claimed_amount or reading.amount
+            await case.attach(reporter.message_id)
+            await case.tell(
+                "DECISION",
+                f"{reporter.name}'s message belongs to this case",
+                "It names the same victim or payment, and the amount fits",
+                evidence=[reporter.message_id],
+            )
+            await case.save()
+        facts = THIRD_PARTY_FACTS if not reporter.owner else [
+            "We have added this message to the case that we already opened about the same payment.",
+            "We are working on it, and will write again with the result.",
+        ]  # fmt: skip
+        await self._say(reporter.message_id, reporter.language, facts, case.pk)
+
+    async def _close_duplicate(self, case: CaseFile, first: CaseFile) -> None:
+        reporter = case.state.reporters[0]
+        known = await db.row("SELECT message_to_caller FROM cases WHERE id = %s", first.pk)
+        owner = reporter.owner and any(r.customer_id == reporter.customer_id for r in first.state.reporters)
+        text = (known["message_to_caller"] if owner else None) or " ".join(THIRD_PARTY_FACTS)
+        why = f"Case {first.case_id} already covers this loss"
+        await case.close("DUPLICATE", text, f"Outcome: DUPLICATE. {why}.", why, [])
+
+    # Answers ----------------------------------------------------------------------------------------
+
+    async def _answer(self, event: dict, reading: MessageReading) -> None:
+        customer, bank = event["customer"], event["bank"]
+        purpose = Purpose("answer question", self.run.pk, event["id"])
+        foreign = [a for a in reading.account_ids if a.upper() not in customer["accounts"]]
+        if reading.kind == "NO_REQUEST":
+            facts = ["Thank you for writing to us.", "If they ever need help with their account, we are here."]
+            await self._say(event["id"], reading.language, facts)
+            return
+        if reading.kind == "ACCOUNT_QUESTION" and (foreign or not reading.about_own_account):
+            why = "The caller is not the owner of the account. Nothing may be told, whatever the relationship"
+            await tell(self.run, "DECISION", "Refused to share another person's details", why,
+                       message_id=event["id"], documents=["CN-02"])  # fmt: skip
+            await self._say(event["id"], reading.language, [
+                "We can only speak about an account with its owner.",
+                "The owner can ask us from their own bank app.",
+                "If they think money is being stolen from it, the owner should tell the bank at once.",
+            ])  # fmt: skip
+            return
+        today = self.run.now().date()
+        notices = await db.rows("SELECT id, title, body FROM notices WHERE bank = %s AND removed_at IS NULL", bank)
+        question = event["text"]
+        if reading.kind == "ACCOUNT_QUESTION":
+            notices = [{"id": "RECORDS", "title": "The customer's own accounts", "body": await self._own_records(customer)}]
+        try:
+            answer = await answer_question(
+                purpose, BANK_NAMES[bank], reading.language, question, f"{today:%A %d %B %Y}", notices,
+                await readable_by(self.run.pk, bank, today),
+            )  # fmt: skip
+        except LlmUnavailable:
+            await self._say(event["id"], reading.language, ["We can't look this up now. The branch or app can help."])
+            return
+        sources = [s for s in answer.used if s]
+        await tell(
+            self.run, "DECISION", "Answered from the bank's own information", ", ".join(sources) or "No source fitted",
+            message_id=event["id"], documents=sources, unsure="" if answer.answered else "The sources have no answer",
+        )  # fmt: skip
+        await self._reply(event["id"], answer.message)
+
+    async def _own_records(self, customer: dict) -> str:
+        lines = []
+        for account_id in customer["accounts"]:
+            account = await self.run.account(account_id, max_age=0.5)
+            if not account:
+                continue
+            frozen = sum(f["amount"] for f in account.freezes if f["status"] in ("ACTIVE", "UNDER_REVIEW"))
+            lines.append(f"Account {account_id} at {BANK_NAMES[account.bank]}: balance {account.balance} Tk, frozen {frozen} Tk.")
+            lines += [
+                f"- {p.at:%d %b %H:%M} {'received' if p.incoming else 'paid'} {p.amount} Tk {p.memo}"
+                for p in reversed(account.payments[-5:])
+            ]
+        return "\n".join(lines)
+
+    async def _say(self, message_id: str, language: str, facts: list[str], case_pk: int | None = None) -> None:
+        purpose = Purpose("write to caller", self.run.pk, message_id, case_pk)
+        fallback = " ".join(facts).replace("their", "your").replace("they", "you")
+        await self._reply(message_id, await write_to_caller(purpose, language, facts, fallback), case_pk)
+
+    async def _reply(self, message_id: str, text: str, case_pk: int | None = None) -> None:
+        for attempt in range(3):
+            try:
+                await self.run.city.reply(self.run.run_id, message_id, text)
+                break
+            except CityUnreachable:
+                await asyncio.sleep(1 + attempt)
+            except CityError as error:
+                if error.status < 500:
+                    log.warning("Reply to %s was refused: %s", message_id, error)
+                    return
+                await asyncio.sleep(1 + attempt)
+        await db.run("UPDATE messages SET reply = %s WHERE run_pk = %s AND id = %s", text, self.run.pk, message_id)
+        await tell(self.run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk)
+
+
+def same_person(first: str | None, second: str | None) -> bool:
+    """Whether two names can be one person. Callers often leave out a part of a name."""
+    if not first or not second:
+        return False
+    a, b = set(first.lower().split()), set(second.lower().split())
+    return len(a & b) >= 2 or a == b
+

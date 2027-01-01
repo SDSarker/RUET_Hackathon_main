@@ -1,0 +1,449 @@
+"""One case: its saved state, its story for the officer, and the actions it has sent."""
+
+import asyncio
+import logging
+import uuid
+from datetime import datetime, timedelta
+
+from pydantic import BaseModel, Field
+
+from app import db
+from app.city.client import CityError, CityUnreachable
+from app.engine.records import bank_of
+from app.engine.run import Run
+
+log = logging.getLogger(__name__)
+OPEN_ACTIONS = ("SENDING", "UNKNOWN", "STARTED")
+HOLDING = ("STARTING", "ACTIVE", "UNDER_REVIEW")
+
+
+class Reporter(BaseModel):
+    """Somebody who wrote about this case."""
+
+    message_id: str
+    customer_id: str
+    name: str
+    bank: str
+    accounts: list[str]
+    owner: bool  # whether the matter is about their own account
+    language: str
+    summary: str
+    how: str = "UNKNOWN"
+
+
+class Answer(BaseModel):
+    """What came back after we asked a caller for something."""
+
+    status: str
+    evidence_id: str | None = None
+    text: str = ""
+    files: list[str] = Field(default_factory=list)
+    reading: dict | None = None
+
+
+class CaseState(BaseModel):
+    reporters: list[Reporter]
+    owner_name: str | None = None
+    claimed_amount: int | None = None
+    claimed_refs: list[str] = Field(default_factory=list)
+    claimed_accounts: list[str] = Field(default_factory=list)
+    answers: dict[str, Answer] = Field(default_factory=dict)
+    police_files: dict[str, dict] = Field(default_factory=dict)  # file id -> what the report says
+    roles: dict[str, str] = Field(default_factory=dict)  # account -> last role, to log only changes
+    unclear_since: dict[str, datetime] = Field(default_factory=dict)
+    cleared: list[str] = Field(default_factory=list)  # accounts released as innocent: never freeze again
+    need_all_proof: list[str] = Field(default_factory=list)  # banks that refused for missing evidence
+    need_police: list[str] = Field(default_factory=list)  # banks that refused without a police report
+    flip_channel: list[str] = Field(default_factory=list)  # banks whose channel answer was not as documented
+    notes: list[str] = Field(default_factory=list)  # one-time decisions already written to the story
+    freeze_id: str | None = None  # release cases: the freeze in question
+    code: str | None = None
+
+
+class CaseFile:
+    def __init__(self, run: Run, record: dict):
+        self.run = run
+        self.pk: int = record["id"]
+        self.case_id: str = record["case_id"]
+        self.kind: str = record["kind"]
+        self.status: str = record["status"]
+        self.opened_at: datetime = record["opened_at"]
+        self.state = CaseState.model_validate(record["state"])
+        self.banks: set[str] = set(record["banks"])
+        self.unsure: list[str] = list(record["unsure"])
+        self.lock = asyncio.Lock()
+
+    # Saving -----------------------------------------------------------------------------------------
+
+    @classmethod
+    async def open(cls, run: Run, kind: str, title: str, state: CaseState) -> "CaseFile":
+        """Open a case in the city and store it. Repeating this after a crash finds the same case."""
+        message_id = state.reporters[0].message_id
+        try:
+            case_id = await run.city.open_case(run.run_id, [message_id])
+        except CityError as error:
+            if error.code != "MESSAGE_IN_CASE":
+                raise
+            case_id = error.body["case_id"]
+        banks = sorted({state.reporters[0].bank})
+        record = await db.row(
+            """INSERT INTO cases (run_pk, case_id, kind, title, state, banks, opened_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (run_pk, case_id) DO UPDATE SET title = EXCLUDED.title RETURNING *""",
+            run.pk,
+            case_id,
+            kind,
+            title,
+            db.json(state.model_dump(mode="json")),
+            banks,
+            run.now(),
+        )
+        case = cls(run, record)
+        await case.attach(state.reporters[0].message_id)
+        return case
+
+    async def attach(self, message_id: str) -> None:
+        """Link a message, and what was recorded for it before the case existed."""
+        for table, column in (("messages", "id"), ("steps", "message_id"), ("llm_calls", "message_id")):
+            await db.run(
+                f"UPDATE {table} SET case_pk = %s WHERE run_pk = %s AND {column} = %s",
+                self.pk,
+                self.run.pk,
+                message_id,
+            )
+
+    async def save(self) -> None:
+        await db.run(
+            "UPDATE cases SET state = %s, banks = %s, unsure = %s WHERE id = %s",
+            db.json(self.state.model_dump(mode="json")),
+            sorted(self.banks),
+            self.unsure,
+            self.pk,
+        )
+
+    # The story --------------------------------------------------------------------------------------
+
+    async def tell(self, kind: str, title: str, reason: str = "", **more) -> None:
+        await tell(self.run, kind, title, reason, case_pk=self.pk, **more)
+
+    async def tell_once(self, note: str, kind: str, title: str, reason: str = "", **more) -> None:
+        """Write a decision the first time it is reached, not on every look at the case."""
+        if note not in self.state.notes:
+            self.state.notes.append(note)
+            await self.tell(kind, title, reason, **more)
+
+    def doubt(self, text: str) -> None:
+        if text not in self.unsure:
+            self.unsure.append(text)
+
+    # People -----------------------------------------------------------------------------------------
+
+    @property
+    def caller(self) -> Reporter:
+        """Whom to ask: the owner when they have written, otherwise the first reporter."""
+        return next((r for r in self.state.reporters if r.owner), self.state.reporters[0])
+
+    def answer(self, info: str) -> Answer | None:
+        return self.state.answers.get(info)
+
+    def statement(self) -> str | None:
+        """The best caller's statement to send as evidence."""
+        for info in ("HOW_IT_HAPPENED", "SOURCE_OF_MONEY", "AMOUNT_AND_TIME", "RECIPIENT", "TRANSACTION_ID"):
+            answer = self.answer(info)
+            if answer and answer.evidence_id:
+                return answer.evidence_id
+        return None
+
+    # Actions ----------------------------------------------------------------------------------------
+
+    async def actions(self, *types: str) -> list[dict]:
+        return await db.rows(
+            "SELECT * FROM actions WHERE case_pk = %s AND type = ANY(%s) ORDER BY created_at", self.pk, list(types)
+        )
+
+    async def freezes(self) -> list[dict]:
+        return await db.rows("SELECT * FROM freezes WHERE case_pk = %s ORDER BY at", self.pk)
+
+    async def ask(self, info: str, why: str) -> None:
+        """Ask the caller once. Asking again would only repeat the answer."""
+        for action in await self.actions("ASK_CALLER"):
+            if action["request"]["info"] == info and action["status"] != "FAILED":
+                return
+        request = {"type": "ASK_CALLER", "info": info, "message_id": self.caller.message_id}
+        await self.act(request, f"Ask the caller for {info.replace('_', ' ').lower()}", why)
+
+    async def act(
+        self, request: dict, title: str, why: str, documents: list[str] | None = None, unsure: str = ""
+    ) -> None:
+        """Write the action down, then send it. The order matters: see `deliver`."""
+        account = request.get("account_id")
+        action = await db.row(
+            "INSERT INTO actions (key, run_pk, case_pk, type, request) VALUES (%s, %s, %s, %s, %s) RETURNING *",
+            str(uuid.uuid4()),
+            self.run.pk,
+            self.pk,
+            request["type"],
+            db.json(request),
+        )
+        await self.tell(
+            "ACTION",
+            title,
+            why,
+            documents=documents or [],
+            evidence=request.get("evidence", []),
+            unsure=unsure,
+            bank=bank_of(account) if account else None,
+            detail={k: v for k, v in request.items() if k not in ("type", "evidence")},
+        )
+        await self.deliver(action)
+
+    async def deliver(self, action: dict) -> None:
+        """Send an action, or send it again after an unclear answer, always with the same key."""
+        key, request = action["key"], action["request"]
+        try:
+            started = await self.run.city.start_action(self.run.run_id, self.case_id, request, key)
+        except CityError as error:
+            if error.code == "BANK_UNAVAILABLE":  # it did not happen; the next look sends it again
+                await self._note_failure(action, "SENDING", "The bank is down; the request did not happen")
+            elif error.code == "BANK_TIMEOUT" or error.status >= 500:
+                await self._note_failure(action, "UNKNOWN", "No answer; the request may or may not have worked")
+            else:
+                await self._note_failure(action, "FAILED", f"The request was refused: {error}")
+            return
+        except CityUnreachable:
+            await self._note_failure(action, "UNKNOWN", "The connection failed; the request may have worked")
+            return
+        await self._started(key, started["action_id"], started["ready_at"])
+
+    async def _started(self, key: str, action_id: str, ready_at: str) -> None:
+        await db.run(
+            "UPDATE actions SET action_id = %s, ready_at = %s, status = 'STARTED' WHERE key = %s AND status <> 'DONE'",
+            action_id,
+            ready_at,
+            key,
+        )
+
+    async def _note_failure(self, action: dict, status: str, title: str) -> None:
+        if action["status"] != status or status != "SENDING":
+            account = action["request"].get("account_id")
+            await self.tell(
+                "ERROR",
+                title,
+                f"{action['type'].replace('_', ' ').capitalize()}",
+                bank=bank_of(account) if account else None,
+            )
+        await db.run("UPDATE actions SET status = %s WHERE key = %s", status, action["key"])
+
+    async def settle_unclear(self) -> None:
+        """Deal with requests that had no clear answer, without ever freezing twice.
+
+        First look for an action the city has and we don't know: that is the lost one. Only when there
+        is none, and the bank has no such freeze request either, is the same request sent again.
+        """
+        unclear = await self._unsettled()
+        if not unclear:
+            return
+        known = {a["action_id"] for a in await db.rows("SELECT action_id FROM actions WHERE case_pk = %s", self.pk)}
+        city_case = next(
+            (c for c in (await self.run.city.run(self.run.run_id))["cases"] if c["case_id"] == self.case_id), None
+        )
+        lost = [
+            await self.run.city.action(self.run.run_id, i)
+            for i in (city_case or {}).get("action_ids", [])
+            if i not in known
+        ]
+        for action in unclear:
+            match = next((a for a in lost if a["type"] == action["type"]), None)
+            if match:
+                lost.remove(match)
+                await self._started(action["key"], match["action_id"], match["ready_at"])
+                await self.tell("RESULT", "The unanswered request had worked", "Found it in the city's case file")
+            elif action["status"] == "UNKNOWN" and action["type"] == "REQUEST_FREEZE":
+                await self._check_with_banks(action)
+            else:
+                await self.deliver(action)
+
+    async def _unsettled(self) -> list[dict]:
+        return await db.rows(
+            """SELECT * FROM actions WHERE case_pk = %s AND status IN ('SENDING', 'UNKNOWN')
+               AND created_at < now() - interval '2 seconds' ORDER BY created_at""",
+            self.pk,
+        )
+
+    async def _check_with_banks(self, action: dict) -> None:
+        """Ask the banks which freeze requests they received before sending one again."""
+        request = action["request"]
+        checks = [c for c in await self.actions("LIST_REQUESTS") if c["created_at"] > action["created_at"]]
+        done = [c for c in checks if c["status"] == "DONE"]
+        if not done:
+            if not [c for c in checks if c["status"] in OPEN_ACTIONS]:
+                why = "A freeze request had no answer. Sending it blindly again could freeze the money twice"
+                await self.act({"type": "LIST_REQUESTS"}, "Ask the banks which requests they received", why)
+            return
+        for received in done[-1]["result"]["requests"]:
+            same = received["account_id"] == request["account_id"] and received["amount"] == request["amount"]
+            if same and not await self._is_known(received):
+                if received["status"] == "PENDING":
+                    return  # it worked; its result will arrive
+                await self.finish(action, {k: received[k] for k in ("status", "freeze_id", "kind", "reason") if k in received})
+                return
+        await self.deliver(action)
+
+    async def _is_known(self, received: dict) -> bool:
+        """Whether a request in the bank's list is one that we already have an answer for."""
+        if "freeze_id" not in received:
+            return False
+        query = "SELECT 1 FROM freezes WHERE run_pk = %s AND freeze_id = %s"
+        return await db.row(query, self.run.pk, received["freeze_id"]) is not None
+
+    async def collect_overdue(self) -> None:
+        """Read results whose event never reached us."""
+        late = self.run.now() - timedelta(minutes=0.5)
+        for action in await db.rows(
+            "SELECT * FROM actions WHERE case_pk = %s AND status = 'STARTED' AND ready_at < %s", self.pk, late
+        ):
+            result = (await self.run.city.action(self.run.run_id, action["action_id"]))["result"]
+            if result is not None:
+                await self.finish(action, result)
+
+    async def finish(self, action: dict, result: dict) -> bool:
+        """Store a result. False if it was stored before, so that it is handled once."""
+        changed = await db.run(
+            "UPDATE actions SET status = 'DONE', result = %s WHERE key = %s AND status <> 'DONE'",
+            db.json(result),
+            action["key"],
+        )
+        if changed:
+            await self._use_result(action["request"], result)
+        return bool(changed)
+
+    async def _use_result(self, request: dict, result: dict) -> None:
+        kind = request["type"]
+        account = request.get("account_id")
+        bank = bank_of(account) if account else None
+        if kind in ("REQUEST_FREEZE", "CONFIRM_FREEZE", "RELEASE_FREEZE"):
+            await self._use_freeze_result(request, result)
+        elif kind == "ESCALATE":
+            approved = result["status"] == "APPROVED"
+            title = "The bank approved the large freeze" if approved else "The bank refused the approval"
+            evidence = [result["evidence_id"]] if result.get("evidence_id") else []
+            await self.tell("RESULT", title, result.get("reason", ""), evidence=evidence, bank=bank)
+        elif kind == "SEND_CODE":
+            self.state.code = result["code"]
+            await self.tell("RESULT", "A one-time code was sent to the registered phone", bank=bank)
+
+    async def _use_freeze_result(self, request: dict, result: dict) -> None:
+        kind = request["type"]
+        known = await db.row(
+            "SELECT * FROM freezes WHERE run_pk = %s AND freeze_id = %s",
+            self.run.pk,
+            request.get("freeze_id") or result.get("freeze_id"),
+        )
+        account = request.get("account_id") or (known or {}).get("account_id")
+        bank = bank_of(account) if account else None
+        if result["status"] == "REJECTED":
+            reason = result.get("reason", "")
+            self._learn_from(bank, reason)
+            await self.tell("RESULT", f"The bank refused: {reason.replace('_', ' ').lower()}", bank=bank)
+            return
+        if kind == "RELEASE_FREEZE":
+            await db.run(
+                "UPDATE freezes SET status = 'RELEASED' WHERE run_pk = %s AND freeze_id = %s",
+                self.run.pk,
+                request["freeze_id"],
+            )
+            await self.tell("RESULT", "The freeze was lifted", bank=bank)
+            return
+        now, expires = self.run.now(), None
+        if result.get("kind") == "TEMPORARY":
+            terms = (await self.run.rule(bank)).temporary
+            expires = now + timedelta(minutes=terms.minutes if terms and terms.minutes else 30)
+        await db.run(
+            """INSERT INTO freezes (run_pk, freeze_id, case_pk, account_id, bank, amount, kind, status, basis, at, expires_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s)
+               ON CONFLICT (run_pk, freeze_id) DO UPDATE SET
+                 kind = EXCLUDED.kind, status = 'ACTIVE', basis = EXCLUDED.basis, expires_at = EXCLUDED.expires_at""",
+            self.run.pk,
+            result["freeze_id"],
+            self.pk,
+            account,
+            bank,
+            request.get("amount") or known["amount"],
+            result.get("kind", "PERMANENT"),
+            request["basis"],
+            now,
+            expires,
+        )
+        amount = request.get("amount") or known["amount"]
+        ends = f", until {expires:%H:%M} unless confirmed" if expires else ""
+        title = f"Frozen: {amount:,} Tk in {account} ({result.get('kind', 'PERMANENT').lower()}{ends})"
+        await self.tell("RESULT", title, evidence=[result["freeze_id"]], bank=bank)
+
+    def _learn_from(self, bank: str | None, reason: str) -> None:
+        """The API's answer wins over what we read in a document."""
+        lists = {
+            "EVIDENCE_MISSING": self.state.need_all_proof,
+            "POLICE_REPORT_REQUIRED": self.state.need_police,
+            "WRONG_CHANNEL": self.state.flip_channel,
+        }
+        target = lists.get(reason)
+        if target is not None and bank:
+            if reason == "WRONG_CHANNEL" and bank in target:
+                target.remove(bank)
+            elif bank not in target:
+                target.append(bank)
+
+    async def close(self, outcome: str, to_caller: str, to_bank: str, reason: str, evidence: list[str]) -> None:
+        body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
+        try:
+            await self.run.city.close_case(self.run.run_id, self.case_id, body)
+        except CityError as error:
+            if error.code not in ("CASE_CLOSED", "RUN_FINISHED"):
+                raise
+        self.status = "CLOSED"
+        await db.run(
+            """UPDATE cases SET status = 'CLOSED', outcome = %s, message_to_caller = %s, report_to_bank = %s,
+                                closed_at = %s WHERE id = %s""",
+            outcome,
+            to_caller,
+            to_bank,
+            self.run.now(),
+            self.pk,
+        )
+        await self.tell(
+            "CLOSE", f"Closed: {outcome.replace('_', ' ').lower()}", reason, evidence=evidence, unsure="; ".join(self.unsure)
+        )
+        await self.save()
+
+
+async def tell(
+    run: Run,
+    kind: str,
+    title: str,
+    reason: str = "",
+    *,
+    case_pk: int | None = None,
+    message_id: str | None = None,
+    documents: list[str] | None = None,
+    evidence: list[str] | None = None,
+    unsure: str = "",
+    bank: str | None = None,
+    detail: dict | None = None,
+) -> None:
+    """Add one step to the story."""
+    await db.run(
+        """INSERT INTO steps (run_pk, case_pk, message_id, at, kind, title, reason, documents, evidence, unsure, bank, detail)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+        run.pk,
+        case_pk,
+        message_id,
+        run.now(),
+        kind,
+        title,
+        reason,
+        documents or [],
+        evidence or [],
+        unsure,
+        bank,
+        db.json(detail or {}),
+    )
