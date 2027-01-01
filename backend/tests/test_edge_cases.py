@@ -60,7 +60,8 @@ async def test_a_wrong_freeze_is_lifted_even_when_the_bank_is_down_at_first(nigh
     for _ in range(2):  # the same answer twice
         await night.told_later("MSG-1", "HOW_IT_HAPPENED", says(how="QUARREL"))
     await night.wait(3)
-    assert await outcomes(night) == ["OPEN"] and not night.city.cases["K-1"]["closed"]  # the caller isn't told of a release before it is real
+    # The caller isn't told of a release before it is real.
+    assert await outcomes(night) == ["OPEN"] and not night.city.cases["K-1"]["closed"]
     restarted = RunWorker(night.worker.pk, night.worker.city)
     await restarted.start()
     await restarted.stop()
