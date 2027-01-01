@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { api, BANKS, type User } from "../api";
+import { Scene, Wordmark } from "../parts/Scene";
 
 export type Portal = "admin" | "bank";
 
@@ -13,7 +14,8 @@ function Frame({ portal, title, children }: { portal: Portal; title: string; chi
   return (
     <main className={`door ${portal}`}>
       <div className="door-side">
-        <p className="brand">Golden Hour <span>{DOOR[portal].name}</span></p>
+        <Scene />
+        <div><Wordmark /><p className="door-name">{DOOR[portal].name}</p></div>
         <p className="door-line">{DOOR[portal].line}</p>
       </div>
       <section className="door-form"><h1>{title}</h1>{children}</section>
@@ -25,8 +27,8 @@ function Frame({ portal, title, children }: { portal: Portal; title: string; chi
 export function Welcome() {
   return (
     <main className="welcome">
-      <div className="welcome-head"><p className="brand">Golden Hour</p>
-        <h1>Stolen money moves between banks in minutes. This is where you see it stopped.</h1></div>
+      <div className="welcome-head"><Scene /><h1><Wordmark /></h1>
+        <p>Stolen money moves between banks in minutes. This is where you see it stopped.</p></div>
       <nav aria-label="Choose your portal">
         <Link to="/bank" className="gate bank"><h2>Bank portal</h2><p>For fraud officers. Follow your bank's cases and freezes, and challenge a decision.</p><b>Enter as an officer</b></Link>
         <Link to="/admin" className="gate admin"><h2>Admin panel</h2><p>For Golden Hour staff. Approve banks, watch activity and failures, and check the cost.</p><b>Enter as an admin</b></Link>
