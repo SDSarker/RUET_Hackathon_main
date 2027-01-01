@@ -101,5 +101,5 @@ Each call stores its tokens and price. The admin panel shows the total and the c
 |---|---|
 | Linked cases | Open a case whose suspicious account also received another victim's money. "Linked cases" is on the right. A second case of the same victim is not shown there |
 | Money map | Open any theft case. The map shows each step and what was frozen |
-| Officers' corrections | In the bank portal, open a case and choose "This decision is wrong" at an account of your bank. A later case with a similar account uses the correction. Its steps name the correction, the case it came from, and the score before and after |
+| Officers' corrections | In the bank portal, open a case and choose "Challenge this freeze" at an account of your bank, give its signs other points and say why. A later case with a similar account uses the correction. Its steps name the correction, the case it came from, and the score before and after |
 | Private logs | `docker compose logs service` contains no phone number. [`privacy.py`](backend/app/privacy.py) hides them in every line, also in other scripts and with dots, dashes or invisible characters between the digits |

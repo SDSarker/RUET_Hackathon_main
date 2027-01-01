@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { BANKS, clock, taka, usd, useLive, type ListedCase } from "../api";
+import { LiveBoard } from "../parts/Live";
 import { caseState, Empty, Loading, SavedBar, Tag } from "../parts/common";
 
 const VIEWS = {
@@ -21,6 +22,7 @@ export function CasesPage({ base }: { base: "/admin" | "/bank" }) {
   const admin = base === "/admin";
   return (
     <>
+      {!admin && <LiveBoard base={base} />}
       <div className="title-row">
         <h1>Cases</h1>
         <div className="filters">
@@ -46,8 +48,8 @@ export function CasesPage({ base }: { base: "/admin" | "/bank" }) {
           <tbody>{shown.map((c) => (
             <tr key={c.id}>
               <td className="wide">
-                <Link to={`/cases/${c.id}`}>{c.title}</Link>
-                <small>{c.case_id} in {c.run_id}{c.unsure.length > 0 && ` · unsure: ${c.unsure[0]}`}</small>
+                <Link to={`${base}/cases/${c.id}`}>{c.title}</Link>
+                <small>{c.case_id} in {c.run_id}{c.unsure.length > 0 && `. Unsure: ${c.unsure[0]}`}</small>
               </td>
               <td><Tag code={caseState(c)} />{c.urgent && <small className="urgent">{c.under_review ? "Rule changed" : `Freeze ends ${clock(c.freeze_ends!)}`}</small>}</td>
               <td>{c.banks.map((b) => <abbr key={b} title={BANKS[b]}>{b}</abbr>)}</td>

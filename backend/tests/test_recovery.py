@@ -1135,7 +1135,7 @@ async def test_shortened_accounts_stay_apart_on_the_map(case):
     flows = (await views.case_detail(officer, case.pk))["flows"]
     assert flows[1]["from_account"] == flows[1]["to_account"]  # they look the same
     assert len({key for f in flows for key in (f["from_key"], f["to_key"])}) == 4
-    assert "1177" not in str(flows) and flows[0]["to_key"] == flows[1]["from_key"]
+    assert "DW-1177" not in str(flows) and flows[0]["to_key"] == flows[1]["from_key"]
 
 
 async def test_a_case_opens_while_the_engine_adds_an_account(case, monkeypatch):

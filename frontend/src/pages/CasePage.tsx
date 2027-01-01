@@ -1,22 +1,35 @@
-import { useState, type FormEvent } from "react";
-import { Link, useParams } from "react-router-dom";
-import { api, BANKS, clock, taka, usd, useLive, words, type CaseAccount, type CaseDetail, type Line, type Step } from "../api";
+import { useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { BANKS, clock, taka, usd, useLive, words, type CaseAccount, type CaseDetail, type Line, type Step } from "../api";
 import { caseState, Empty, Loading, Tag } from "../parts/common";
+import { Challenge } from "../parts/Challenge";
+import { NowLine, QUESTIONS, Track } from "../parts/Live";
 import { MoneyMap } from "../parts/MoneyMap";
+import { BankRules, RuleCode, RulesOfCase } from "../parts/Rules";
 
 export function CasePage({ base }: { base: "/admin" | "/bank" }) {
   const { id } = useParams();
-  const { data, error, reload } = useLive<CaseDetail>(`${base}/cases/${id}`, 4);
+  const [asked] = useSearchParams();
+  const { data, error, reload } = useLive<CaseDetail>(`${base}/cases/${id}`, 2);
   if (!data) return <Loading error={error} />;
   const victims = new Set(data.accounts.filter((a) => a.role === "VICTIM").map((a) => a.key));
   const returned = data.flows.filter((f) => victims.has(f.to_key)).reduce((sum, f) => sum + f.stolen, 0);
   const lost = data.flows.filter((f) => f.to_account === "CASH").reduce((sum, f) => sum + f.stolen, 0);
+  const frozenIn = (key: string) => data.freezes
+    .filter((f) => f.key === key && ["ACTIVE", "UNDER_REVIEW"].includes(f.status)).reduce((sum, f) => sum + f.amount, 0);
+  const suspects = data.viewer_is_home ? [] : data.accounts.filter((a) => a.own && a.role === "SUSPECT");
   return (
-    <>
-      <p className="back"><Link to={base === "/admin" ? "/cases" : "/"}>All cases</Link></p>
+    <RulesOfCase first={asked.get("rule") ?? undefined} base={base} caseId={data.id} key={data.id}>
+      <p className="back"><Link to={base === "/admin" ? "/admin/cases" : "/bank"}>All cases</Link></p>
       <div className="title-row">
         <h1>{data.title}</h1><Tag code={caseState(data)} />
+        <button className="quiet print" onClick={() => print()}>Print or save the report</button>
       </div>
+      {suspects.map((a) => (
+        <p key={a.key} className="alert-line"><b>Suspicious account at your bank.</b> {taka(a.stolen_in)} reported stolen at {BANKS[data.home_bank]} reached {a.account_id}.
+          {" "}{frozenIn(a.key) > 0 ? `${taka(frozenIn(a.key))} is frozen.` : "Nothing is frozen there now."}</p>))}
+      <div className="progress"><Track kind={data.kind} activity={data.activity} stopped={data.status === "UNFINISHED"} />{data.status === "OPEN" && <NowLine activity={data.activity} />}
+        {data.status === "UNFINISHED" && <p className="doubt">The run ended before this case could be closed, so no closing report was sent. Everything that happened until then is kept below.</p>}</div>
       <dl className="facts">
         <div><dt>Case</dt><dd>{data.case_id} in {data.run_id}</dd></div>
         <div><dt>City time</dt><dd>{clock(data.opened_at)} to {data.closed_at ? clock(data.closed_at) : "now"}</dd></div>
@@ -37,6 +50,7 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
         <p className="hint">This case began at {BANKS[data.home_bank]}. You see what concerns your own accounts. Names, messages
           and reasons about the other bank's customers stay with that bank, and its account numbers are shortened.</p>
       )}
+      <BankRules />
       <div className="columns">
         <section>
           <h2>What happened, step by step</h2>
@@ -47,20 +61,21 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
           {data.accounts.some((a) => a.role !== "VICTIM") && (
             <section><h2>Accounts on the trail</h2>
               {data.accounts.filter((a) => a.role !== "VICTIM").map((a) => (
-                <AccountCard key={a.key} account={a} caseId={data.id} canCorrect={base === "/bank" && a.own} onSaved={reload} />
+                <AccountCard key={a.key} account={a} caseId={data.id} frozen={frozenIn(a.key)}
+                  openFirst={asked.get("challenge") === a.account_id} canCorrect={base === "/bank" && a.own} onSaved={reload} />
               ))}</section>
           )}
           {data.linked.length > 0 && (
             <section><h2>Linked cases</h2>
               <ul className="plain">{data.linked.map((l) => (
-                <li key={`${l.id}-${l.account_id}`}><Link to={`/cases/${l.id}`}>{l.case_id}: {l.title}</Link>
+                <li key={`${l.id}-${l.account_id}`}><Link to={`${base}/cases/${l.id}`}>{l.case_id}: {l.title}</Link>
                   <small>Their money also reached {l.account_id}</small></li>))}</ul></section>
           )}
           {data.freezes.length > 0 && (
             <section><h2>Freezes</h2>
               <ul className="plain">{data.freezes.map((f) => (
                 <li key={f.freeze_id}>{taka(f.amount)} in {f.account_id} <Tag code={f.status} />
-                  <small>{f.freeze_id}, {f.kind.toLowerCase()}, under {f.basis}
+                  <small>{f.freeze_id}, {f.kind.toLowerCase()}, under rule <RuleCode id={f.basis} />
                     {f.expires_at && f.status === "ACTIVE" && `, ends ${clock(f.expires_at)}`}</small></li>))}</ul></section>
           )}
           {data.final_answers.length > 0 && (
@@ -83,16 +98,9 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
           {data.report_to_bank && <section><h2>Report to the bank</h2><p>{data.report_to_bank}</p></section>}
         </div>
       </div>
-    </>
+    </RulesOfCase>
   );
 }
-
-const QUESTIONS: Record<string, string> = {
-  SOURCE_OF_MONEY: "Where did the frozen money come from?", TRANSACTION_ID: "What is the transaction id?",
-  HOW_IT_HAPPENED: "How did it happen?", AMOUNT_AND_TIME: "How much was it, and when?", RECIPIENT: "Who received the money?",
-  PAYMENT_PROOF: "Can you send a proof of the payment?", POLICE_REPORT: "Can you send the police report?",
-  ONE_TIME_CODE: "Which code did we send to your phone?", RECENT_ACTIVITY: "What did you last use the account for?",
-};
 
 /** One turn of the conversation: the caller's words on grey, ours on green. */
 function TalkLine({ line, customer }: { line: Line; customer: string }) {
@@ -122,7 +130,7 @@ function StepRow({ step }: { step: Step }) {
         {step.unsure && <p className="doubt">Unsure: {step.unsure}</p>}
         {(step.documents.length > 0 || step.evidence.length > 0) && (
           <p className="sources">
-            {step.documents.length > 0 && <>Rule: {step.documents.join(", ")} </>}
+            {step.documents.length > 0 && <>Rule: {step.documents.map((d) => <RuleCode key={d} id={d} />)} </>}
             {step.evidence.length > 0 && <>Evidence: {step.evidence.join(", ")}</>}
           </p>
         )}
@@ -131,35 +139,19 @@ function StepRow({ step }: { step: Step }) {
   );
 }
 
-function AccountCard({ account: a, caseId, canCorrect, onSaved }:
-  { account: CaseAccount; caseId: number; canCorrect: boolean; onSaved: () => void }) {
-  const [editing, setEditing] = useState(false);
-  const [error, setError] = useState("");
-  const opposite = a.role === "SUSPECT" ? "INNOCENT" : "SUSPECT";
-  const save = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const reason = String(new FormData(event.currentTarget).get("reason"));
-    try {
-      await api(`/bank/cases/${caseId}/corrections`, "POST", { account_id: a.account_id, should_be: opposite, reason });
-      setEditing(false); setError(""); onSaved();
-    } catch (problem) { setError((problem as Error).message); }
-  };
+function AccountCard({ account: a, caseId, frozen, canCorrect, openFirst, onSaved }:
+  { account: CaseAccount; caseId: number; frozen: number; canCorrect: boolean; openFirst: boolean; onSaved: () => void }) {
+  const [editing, setEditing] = useState(openFirst);
   return (
-    <article className="account">
-      <p><b>{a.account_id}</b> <Tag code={a.role} /></p>
-      <small>{BANKS[a.bank] ?? a.bank}. Received {taka(a.stolen_in)}{a.score !== null && `, score ${a.score}`}</small>
-      {a.corrected_to && <p className="doubt">Corrected to {words(a.corrected_to).toLowerCase()}: {a.correction}</p>}
-      {canCorrect && !a.corrected_to && !editing && a.signals.length > 0 && (
-        <button className="quiet" onClick={() => setEditing(true)}>This decision is wrong</button>)}
-      {editing && (
-        <form onSubmit={save}>
-          <label>Why is this account {opposite === "INNOCENT" ? "innocent" : "suspicious"}?
-            <textarea name="reason" rows={3} minLength={5} maxLength={500} required autoFocus /></label>
-          <p className="hint">Later decisions about similar accounts will use this, and show it.</p>
-          {error && <p className="error" role="alert">{error}</p>}
-          <button>Save correction</button> <button type="button" className="quiet" onClick={() => setEditing(false)}>Cancel</button>
-        </form>
-      )}
+    <article className={`account ${frozen > 0 ? "frozen" : ""}`} id={a.key}>
+      <p><b>{a.account_id}</b> <Tag code={a.role} />{frozen > 0 && <> <Tag code="FROZEN" /></>}</p>
+      <small>{BANKS[a.bank] ?? a.bank}. Received {taka(a.stolen_in)}{frozen > 0 && `, ${taka(frozen)} frozen`}{a.score !== null && `, score ${a.score}`}</small>
+      {a.corrected_to && <p className="doubt">Challenged by an officer, should be {words(a.corrected_to).toLowerCase()}: {a.correction}</p>}
+      {canCorrect && !editing && a.signals.length > 0 && (
+        <button className={frozen > 0 && !a.corrected_to ? "" : "quiet"} onClick={() => setEditing(true)}>
+          {a.corrected_to ? "Change the challenge" : frozen > 0 ? "Challenge this freeze" : "Challenge this decision"}</button>)}
+      {canCorrect && editing && a.signals.length > 0 && (
+        <Challenge account={a} caseId={caseId} frozen={frozen} onCancel={() => setEditing(false)} onSaved={() => { setEditing(false); onSaved(); }} />)}
     </article>
   );
 }

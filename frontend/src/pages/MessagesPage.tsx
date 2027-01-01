@@ -9,7 +9,7 @@ export function MessagesPage() {
   return (
     <>
       <h1>Questions</h1>
-      <p className="lead">Messages that needed an answer and no case.</p>
+      <p className="lead">Messages without a case: questions that were answered, and reports that are still being read.</p>
       {!data.length && <Empty>No questions yet.</Empty>}
       <div className="grid">{data.map((m) => (
         <article key={`${m.run}-${m.id}`} className="message card">

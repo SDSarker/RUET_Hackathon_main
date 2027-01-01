@@ -39,6 +39,9 @@ class Purpose:
     case_pk: int | None = None
 
 
+# Calls that are going on now, so that the panels can show what the model is doing. Kept in memory only.
+working: dict[int, tuple[Purpose, float]] = {}
+
 _client: genai.Client | None = None
 _slots = asyncio.Semaphore(MAX_PARALLEL)
 
@@ -75,6 +78,7 @@ async def ask[Answer: BaseModel](
     for model in (main, main, fallback):
         started = time.monotonic()
         response, error = None, None
+        working[id(config)] = (purpose, started)
         try:
             async with _slots:
                 response = await asyncio.wait_for(
@@ -86,6 +90,7 @@ async def ask[Answer: BaseModel](
             error = f"{type(problem).__name__}: {problem}"[:300]
             log.warning("LLM %s failed on %s: %s", purpose.name, model, error)
         finally:
+            working.pop(id(config), None)
             await _record(purpose, model, response, time.monotonic() - started, error)
     raise LlmUnavailable(purpose.name)
 

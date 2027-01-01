@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app import db
-from app.portal import views
+from app.portal import live, views
 from app.portal.auth import Admin, Officer
 from app.rules.resolve import BANKS, in_force
 
@@ -33,10 +33,29 @@ async def my_cases(user: Officer, run: int | None = None) -> list[dict]:
 
 @bank.get("/cases/{case_pk}")
 async def my_case(user: Officer, case_pk: int) -> dict:
-    found = await views.case_detail(user, case_pk)
+    found = await live.case_detail(user, case_pk)
     if not found:
         raise HTTPException(404, "There is no such case at your bank")
     return found
+
+
+@bank.get("/cases/{case_pk}/rules")
+async def my_case_rules(user: Officer, case_pk: int) -> dict:
+    found = await live.case_rules(user, case_pk)
+    if not found:
+        raise HTTPException(404, "There is no such case at your bank")
+    return found
+
+
+@bank.get("/live")
+async def my_live_work(user: Officer) -> dict:
+    return await live.board(user)
+
+
+@bank.get("/alerts")
+async def my_alerts(user: Officer) -> list[dict]:
+    """Suspicious accounts at this bank that came up in cases of other banks."""
+    return await live.alerts(user.bank)
 
 
 @bank.get("/freezes")
@@ -200,10 +219,23 @@ async def all_cases(user: Admin, run: int | None = None) -> list[dict]:
 
 @staff.get("/cases/{case_pk}")
 async def any_case(user: Admin, case_pk: int) -> dict:
-    found = await views.case_detail(user, case_pk)
+    found = await live.case_detail(user, case_pk)
     if not found:
         raise HTTPException(404, "There is no such case")
     return found
+
+
+@staff.get("/cases/{case_pk}/rules")
+async def any_case_rules(user: Admin, case_pk: int) -> dict:
+    found = await live.case_rules(user, case_pk)
+    if not found:
+        raise HTTPException(404, "There is no such case")
+    return found
+
+
+@staff.get("/live")
+async def live_work(user: Admin) -> dict:
+    return await live.board(user)
 
 
 @staff.get("/messages")
