@@ -70,6 +70,7 @@ async def read(run: Run, event: dict) -> MessageReading:
         f"{event['customer']['name']} wrote: {reading.kind.replace('_', ' ').lower()}",
         reading.summary,
         message_id=event["id"],
+        bank=event["bank"],
         unsure=unsure,
         detail={"transfers": reading.transfer_ids, "amount": reading.amount, "how": reading.how},
     )
@@ -102,7 +103,11 @@ class FrontDesk:
         reading = await read(self.run, event)
         known = await db.row("SELECT case_pk, reply FROM messages WHERE run_pk = %s AND id = %s", self.run.pk, event["id"])
         if known["case_pk"]:
-            return self.cases.get(known["case_pk"])
+            case = self.cases.get(known["case_pk"])
+            joined = [r for r in case.state.reporters[1:] if r.message_id == event["id"]] if case else []
+            if joined and not known["reply"]:  # stopped between joining the case and answering
+                await self._tell_joined(case, joined[0])
+            return case
         if known["reply"]:
             return None
         if reading.kind in ("THEFT_REPORT", "PURCHASE_QUARREL", "RELEASE_REQUEST"):
@@ -158,8 +163,14 @@ class FrontDesk:
             amounts = (reading.amount, state.claimed_amount)
             fits = not all(amounts) or abs(amounts[0] - amounts[1]) <= 0.1 * max(amounts)
             new_payment = bool(refs and state.claimed_refs)
+            if reporter.owner and any(r.owner and r.customer_id != reporter.customer_id for r in state.reporters):
+                continue  # two customers who each speak for themselves are two victims, whatever their names
             own = reporter.owner and any(r.owner and r.customer_id == reporter.customer_id for r in state.reporters)
             names_victim = same_person(reading.owner_name if not reporter.owner else reporter.name, state.owner_name)
+            if names_victim and not own and not all(amounts):
+                # Nobody gave an amount to compare, so a name alone must carry it: only the same full name does.
+                named = reading.owner_name if not reporter.owner else reporter.name
+                names_victim = set(named.lower().split()) == set(state.owner_name.lower().split())
             if fits and not new_payment and (own or names_victim):
                 return case
         return None
@@ -179,11 +190,15 @@ class FrontDesk:
             await case.attach(reporter.message_id)
             await case.tell(
                 "DECISION",
-                f"{reporter.name}'s message belongs to this case",
+                "Another message belongs to this case",
                 "It names the same victim or payment, and the amount fits",
                 evidence=[reporter.message_id],
+                bank=reporter.bank,
             )
             await case.save()
+        await self._tell_joined(case, reporter)
+
+    async def _tell_joined(self, case: CaseFile, reporter: Reporter) -> None:
         facts = THIRD_PARTY_FACTS if not reporter.owner else [
             "We have added this message to the case that we already opened about the same payment.",
             "We are working on it, and will write again with the result.",
@@ -259,8 +274,8 @@ class FrontDesk:
 
 
 def same_person(first: str | None, second: str | None) -> bool:
-    """Whether two names can be one person. Callers often leave out a part of a name."""
+    """Whether two names can be one person. A caller may leave out a part, but no part may differ."""
     if not first or not second:
         return False
-    a, b = set(first.lower().split()), set(second.lower().split())
-    return len(a & b) >= 2 or a == b
+    a, b = (set(name.lower().replace(".", " ").split()) for name in (first, second))
+    return a == b or (min(len(a), len(b)) >= 2 and (a <= b or b <= a))

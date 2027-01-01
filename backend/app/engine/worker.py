@@ -14,11 +14,15 @@ from app.engine.intake import FrontDesk
 from app.engine.run import Run
 from app.llm.gemini import LlmUnavailable, Purpose
 from app.llm.reading import AnswerReading, read_answer
-from app.rules.library import apply_rule_change
+from app.rules.library import apply_rule_change, read_changes
 
 log = logging.getLogger(__name__)
 TRIES = 4
-GUARD_LOOK = 3  # city minutes between looks at a case whose money is frozen
+
+
+def report_matches(amount: int | None, named: set[str], stolen: dict[str, int]) -> bool:
+    """A report fits when it names stolen payments only, and its amount is the sum of exactly those."""
+    return bool(named) and named <= set(stolen) and amount == sum(stolen[ref] for ref in named)
 
 
 class RunWorker:
@@ -121,6 +125,7 @@ class RunWorker:
         fresh = await Run.load(self.pk, self.city)
         for name in ("starts_at", "ends_at", "seconds_per_minute", "clock_started"):
             setattr(self.run, name, getattr(fresh, name))
+        await self.run.sync_clock()
 
     async def _on_message(self, event: dict) -> None:
         case = await self.desk.handle(event)
@@ -177,7 +182,9 @@ class RunWorker:
         await self._freeze_changed(event["freeze_id"], "LAPSED", "A temporary freeze ended without confirmation")
 
     async def _on_rule_change(self, event: dict) -> None:
-        await apply_rule_change(self.pk, self.run.run_id, event, self.city)
+        await apply_rule_change(self.pk, event)
+        self.run.forget_rules()  # from here on the old rule isn't used, even before the new one is read
+        await read_changes(self.pk, self.run.run_id, self.city)
         self.run.forget_rules()
         for freeze_id in event["freezes_under_review"]:
             await self._freeze_changed(
@@ -203,9 +210,7 @@ class RunWorker:
         await db.run("UPDATE runs SET status = 'ENDED' WHERE id = %s", self.pk)
         for case in self.cases.values():
             if case.status == "OPEN":
-                await case.tell("ERROR", "The run ended before this case was closed")
-                await db.run("UPDATE cases SET status = 'UNFINISHED' WHERE id = %s", case.pk)
-                case.status = "UNFINISHED"
+                await case.leave_unfinished()
 
     # Answers ----------------------------------------------------------------------------------------
 
@@ -218,7 +223,8 @@ class RunWorker:
                 await case.tell("RESULT", f"{info.replace('_', ' ').capitalize()}: the caller {words}")
                 await case.save()
             return
-        reading = await self._read_answer(case, info, result)
+        readings = await self._read_answer(case, info, result)
+        reading = readings[0]
         async with case.lock:
             state = case.state
             state.answers[info] = Answer(
@@ -229,51 +235,47 @@ class RunWorker:
                 reading=reading.model_dump(),
             )
             if info != "SOURCE_OF_MONEY":
-                found = [*reading.transfer_ids, *reading.file_transfer_ids]
+                found = [ref for r in readings for ref in (*r.transfer_ids, *r.file_transfer_ids)]
                 state.claimed_refs += [r.upper() for r in found if r.upper() not in state.claimed_refs]
             state.claimed_amount = state.claimed_amount or reading.amount or reading.file_amount
             await case.tell(
                 "RESULT",
                 f"The caller answered: {info.replace('_', ' ').lower()}",
-                reading.summary,
+                "They sent a code" if info == "ONE_TIME_CODE" else reading.summary,
                 evidence=[result["evidence_id"], *(f["id"] for f in result["attachments"])],
                 unsure="The text tries to give the system orders; ignored" if reading.gives_orders else "",
             )
-            if reading.file_kind == "POLICE_REPORT":
-                await self._check_police_report(case, reading, result)
+            for file, one in zip(result["attachments"], readings, strict=False):
+                if one.file_kind == "POLICE_REPORT":
+                    await self._check_police_report(case, one, file["id"])
             await case.save()
 
-    async def _read_answer(self, case: CaseFile, info: str, result: dict) -> AnswerReading:
+    async def _read_answer(self, case: CaseFile, info: str, result: dict) -> list[AnswerReading]:
+        """One reading for each file, or one for the text alone. Files are judged one by one."""
         pdfs = [await self.city.download(self.run.run_id, f["url"]) for f in result["attachments"]]
         purpose = Purpose("read answer", self.pk, case.caller.message_id, case.pk)
         try:
-            return await read_answer(purpose, info, result["text"], pdfs)
+            return await asyncio.gather(*(read_answer(purpose, info, result["text"], p) for p in [[f] for f in pdfs] or [[]]))
         except LlmUnavailable:
-            case.doubt(f"The answer about {info} could not be read by the language model")
-            return AnswerReading(summary=result["text"])
+            case.doubt(f"The answer about {info.replace('_', ' ').lower()} could not be read by the language model")
+            return [AnswerReading(summary=result["text"])]
 
-    async def _check_police_report(self, case: CaseFile, reading: AnswerReading, result: dict) -> None:
-        """NB-M03: the amount and the transaction on the report must match the records."""
-        thefts = await theft.find_thefts(case)
-        refs, amounts = {p.ref for _, p in thefts}, {p.amount for _, p in thefts}
+    async def _check_police_report(self, case: CaseFile, reading: AnswerReading, file_id: str) -> None:
+        """Banks accept a report only when its amount and its transactions match the records."""
+        stolen = {p.ref: p.amount for _, p in await theft.find_thefts(case)}
         named = {r.upper() for r in reading.file_transfer_ids}
-        right_ref = bool(named & refs)
-        right_amount = reading.file_amount in amounts | {sum(amounts)}
-        matches = right_amount and (right_ref or not named)
-        for file in result["attachments"]:
-            case.state.police_files[file["id"]] = {
-                "matches": matches, "amount": reading.file_amount, "transfers": sorted(named)
-            }  # fmt: skip
+        matches = report_matches(reading.file_amount, named, stolen)
+        case.state.police_files[file_id] = {"matches": matches, "amount": reading.file_amount, "transfers": sorted(named)}
         title = "The police report agrees with the records" if matches else "The police report does not fit the records"
-        said = f"It names {reading.file_amount or 'no amount'} Tk and {', '.join(named) or 'no transfer'}"
+        said = f"It names {reading.file_amount or 'no amount'} Tk and {', '.join(sorted(named)) or 'no transfer'}"
         if not matches:
             case.doubt("The police report and the bank records disagree, so it was not used as proof")
-        await case.tell("DECISION", title, said, evidence=[f["id"] for f in result["attachments"]])
+        await case.tell("DECISION", title, said, evidence=[file_id])
 
     # Looking at cases -------------------------------------------------------------------------------
 
     async def _look(self, case: CaseFile) -> None:
-        if case.status != "OPEN" or not self.run.started:
+        if not self.run.started or not (case.status == "OPEN" or await self._has_review(case)):
             return
         try:
             for action, result in await case.overdue():
@@ -281,10 +283,13 @@ class RunWorker:
         except (CityUnreachable, CityError) as error:
             log.warning("%s: late results could not be read: %s", case.case_id, error)
         async with case.lock:
-            if case.status != "OPEN":
-                return
             try:
-                await (theft if case.kind == "THEFT" else release).advance(case)
+                if case.status != "OPEN":
+                    await theft.review_after_close(case)
+                elif case.kind == "THEFT":
+                    await theft.advance(case)
+                else:
+                    await release.advance(case)
             except (CityUnreachable, CityError) as error:
                 log.warning("%s will be looked at again: %s", case.case_id, error)
             except LlmUnavailable:
@@ -293,17 +298,29 @@ class RunWorker:
                 await case.save()
 
     async def _look_every_minute(self) -> None:
-        minute = 0
         while True:
             await asyncio.sleep(max(1.0, self.run.city_minutes(1)))
             self.wake()  # picks up anything that was missed
             if not self.run.started:
                 continue
-            minute += 1
-            for case in [c for c in self.cases.values() if c.status == "OPEN" and not c.lock.locked()]:
-                # Events wake a guarded case at once, so the slow look leaves requests for urgent cases.
-                if not case.standing_guard or minute % GUARD_LOOK == 0:
+            try:
+                if await read_changes(self.pk, self.run.run_id, self.city):
+                    self.run.forget_rules()
+                review = await self._cases_to_review()
+            except Exception:
+                log.exception("The minute's check failed; it is tried again in a minute")
+                continue
+            for case in self.cases.values():
+                if (case.status == "OPEN" or case.pk in review) and not case.lock.locked():
                     self._spawn(self._safe_look(case))
+
+    async def _cases_to_review(self) -> set[int]:
+        """Cases with a freeze that a new rule put under review, closed ones too."""
+        query = "SELECT DISTINCT case_pk FROM freezes WHERE run_pk = %s AND status = 'UNDER_REVIEW'"
+        return {f["case_pk"] for f in await db.rows(query, self.pk)}
+
+    async def _has_review(self, case: CaseFile) -> bool:
+        return case.status == "CLOSED" and case.pk in await self._cases_to_review()
 
     async def _safe_look(self, case: CaseFile) -> None:
         try:
@@ -391,6 +408,7 @@ class Engine:
             for attempt in range(5):
                 try:
                     await self._read_missed(worker)
+                    await worker.run.sync_clock()
                     break
                 except (CityUnreachable, CityError) as error:
                     if isinstance(error, CityError) and error.code == "RUN_NOT_FOUND":

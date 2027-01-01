@@ -13,7 +13,7 @@ async def main() -> None:
     await db.open_pool()
     city = CityClient()
     try:
-        print("documents added:", await prepare_library(city))
+        print("documents still missing:", await prepare_library(city))
     finally:
         await city.close()
         await db.close_pool()

@@ -1,4 +1,7 @@
-from app.engine.intake import same_person
+from types import SimpleNamespace
+
+from app.engine.casefile import CaseState, Reporter
+from app.engine.intake import FrontDesk, same_person
 from app.portal.views import mask_account, mask_text
 from app.privacy import mask_phones
 
@@ -22,4 +25,26 @@ def test_a_bank_sees_only_its_own_account_numbers():
 def test_names_match_when_a_part_is_missing():
     assert same_person("Rahima Khatun", "rahima khatun begum")
     assert not same_person("Rahima Khatun", "Rahima Begum")
+    assert same_person("Md. Rahim Uddin", "Rahim Uddin")
+    assert not same_person("Md Rahim Uddin", "Md Karim Uddin")
     assert not same_person(None, "Rahima Khatun")
+
+
+def test_a_name_joins_reports_only_with_a_fitting_amount_or_as_the_full_name():
+    def reporter(customer, owner):
+        return Reporter(message_id="M", customer_id=customer, name=customer, bank="BCB", accounts=[], owner=owner,
+                        language="English", summary="")  # fmt: skip
+
+    state = CaseState(reporters=[reporter("Rahima Khatun", True)], owner_name="Rahima Khatun", claimed_amount=5_000)
+    case = SimpleNamespace(kind="THEFT", state=state)
+    desk = FrontDesk(None, {1: case})
+
+    def same(name, amount):
+        reading = SimpleNamespace(transfer_ids=[], amount=amount, owner_name=name)
+        return desk._same_theft(reporter("Her Son", False), reading) is case
+
+    assert same("Rahima Khatun Begum", 5_000) and same("rahima khatun", None)
+    assert not same("Rahima Khatun Begum", None) and not same("Rahima Khatun", 90_000)
+    other = SimpleNamespace(transfer_ids=[], amount=5_000, owner_name=None)
+    namesake = reporter("C-2", True).model_copy(update={"name": "Rahima Khatun"})
+    assert desk._same_theft(namesake, other) is None

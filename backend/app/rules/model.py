@@ -58,3 +58,4 @@ class BankRule(BaseModel):
     night_desk: NightDesk | None = None
     usual: dict[str, Usual] = Field(default_factory=dict)
     sources: list[str] = Field(default_factory=list)
+    unread: list[str] = Field(default_factory=list)  # new documents that could not be read yet

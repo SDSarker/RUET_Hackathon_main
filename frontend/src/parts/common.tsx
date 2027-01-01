@@ -11,7 +11,7 @@ export function Empty({ children }: { children: ReactNode }) {
 
 const TONE: Record<string, string> = {
   RECOVERED: "good", RELEASED: "good", PARTIAL: "warn", LOST: "bad", OPEN: "live", UNFINISHED: "bad",
-  FROZEN_AND_GUARDED: "good", SUSPECT: "bad", UNCLEAR: "warn", INNOCENT: "good", ACTIVE: "good", UNDER_REVIEW: "warn", LAPSED: "bad",
+  SUSPECT: "bad", UNCLEAR: "warn", INNOCENT: "good", ACTIVE: "good", UNDER_REVIEW: "warn", LAPSED: "bad",
   PENDING: "warn", APPROVED: "good", SUSPENDED: "bad", RUNNING: "live", TEMPORARY: "warn",
 };
 export function Tag({ code }: { code: string }) {
@@ -29,4 +29,4 @@ export function SavedBar({ stolen, frozen }: { stolen: number; frozen: number })
 }
 
 export const caseState = (c: ListedCase) =>
-  c.status === "CLOSED" && c.outcome ? c.outcome : c.status === "OPEN" && c.on_guard ? "FROZEN_AND_GUARDED" : c.status;
+  c.status === "CLOSED" && c.outcome ? c.outcome : c.status;

@@ -67,7 +67,7 @@ async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose)
 
 
 async def prepare_library(city: CityClient) -> int:
-    """Download and read every document that isn't prepared yet. Returns how many were added."""
+    """Download and read every document that isn't prepared yet. Returns how many are still missing."""
     known = {d["id"] for d in await db.rows("SELECT id FROM documents")}
     missing = [d for d in await city.documents() if d["id"] not in known]
 
@@ -85,7 +85,7 @@ async def prepare_library(city: CityClient) -> int:
         )
         return True
 
-    return sum(await asyncio.gather(*(add(document) for document in missing)))
+    return (await asyncio.gather(*(add(document) for document in missing))).count(False)
 
 
 async def run_library(run_pk: int) -> list[dict]:
@@ -117,8 +117,8 @@ async def readable_by(run_pk: int | None, bank: str, today: date) -> list[dict]:
     return readable + coming
 
 
-async def apply_rule_change(run_pk: int, run: str, event: dict, city: CityClient) -> None:
-    """Store a rule change for this run only."""
+async def apply_rule_change(run_pk: int, event: dict) -> None:
+    """Store a rule change for this run only. The new document counts as unread until `read_changes`."""
     await db.run(
         """INSERT INTO run_documents (run_pk, id, withdrawn, at) VALUES (%s, %s, true, %s)
            ON CONFLICT (run_pk, id) DO UPDATE SET withdrawn = true""",
@@ -126,23 +126,37 @@ async def apply_rule_change(run_pk: int, run: str, event: dict, city: CityClient
         event["withdrawn"],
         event["at"],
     )
-    document = event["document"]
-    try:
-        row = await _prepare(document, city, run, Purpose("read rule change", run_pk))
-    except LlmUnavailable:
-        # The old terms under the new id are the best guess. The bank still checks every request.
-        old = await db.row("SELECT rule FROM documents WHERE id = %s", event["withdrawn"])
-        rule = old["rule"] if old else None
-        for terms in ("permanent", "temporary"):
-            if rule and rule[terms]:
-                rule[terms]["cite"] = document["id"]
-        row = {k: document[k] for k in ("id", "issuer", "title", "issued", "effective", "replaces")}
-        row |= {"body": document["body"] or "", "is_pdf": document["body"] is None, "rule": rule}
+    await _store_change(run_pk, _unread(event["document"]), event["at"])
+
+
+async def read_changes(run_pk: int, run: str, city: CityClient) -> bool:
+    """Read new documents that aren't read yet. True if the rules changed by it."""
+    changed = False
+    for change in await db.rows(
+        "SELECT document, at FROM run_documents WHERE run_pk = %s AND document->>'unread' = 'true'", run_pk
+    ):
+        try:
+            row = await _prepare(change["document"]["source"], city, run, Purpose("read rule change", run_pk))
+        except LlmUnavailable:
+            log.warning("%s could not be read yet", change["document"]["id"])
+            continue
+        await _store_change(run_pk, row, change["at"])
+        changed = True
+    return changed
+
+
+def _unread(document: dict) -> dict:
+    row = {k: document[k] for k in ("id", "issuer", "title", "issued", "effective", "replaces")}
+    return row | {"body": document["body"] or "", "is_pdf": document["body"] is None, "rule": None, "unread": True,
+                  "source": document}  # fmt: skip
+
+
+async def _store_change(run_pk: int, row: dict, at: str) -> None:
     await db.run(
         """INSERT INTO run_documents (run_pk, id, document, at) VALUES (%s, %s, %s, %s)
            ON CONFLICT (run_pk, id) DO UPDATE SET document = EXCLUDED.document""",
         run_pk,
-        document["id"],
+        row["id"],
         db.json(row),
-        event["at"],
+        at,
     )

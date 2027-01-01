@@ -16,7 +16,6 @@ log = logging.getLogger(__name__)
 OPEN_ACTIONS = ("SENDING", "UNKNOWN", "STARTED")
 HOLDING = ("STARTING", "ACTIVE", "UNDER_REVIEW")
 
-GUARD = "guard"  # note: the money is frozen, and the case waits for the end of the night
 LIST_IS_OLD = 2.5  # city minutes
 MAX_LISTS = 12
 
@@ -249,8 +248,11 @@ class CaseFile:
         city_case = next((c for c in (await self.run.city.run(self.run.run_id))["cases"] if c["case_id"] == self.case_id), None)
         lost = [await self.run.city.action(self.run.run_id, i) for i in (city_case or {}).get("action_ids", []) if i not in known]
         for action in unclear:
-            match = next((a for a in lost if a["type"] == action["type"]), None)
-            if match:
+            # The city's actions don't say which account they were for. Two of a kind can't be told apart.
+            same_kind = [a for a in lost if a["type"] == action["type"]]
+            alone = sum(a["type"] == action["type"] for a in unclear) == 1
+            if len(same_kind) == 1 and alone:
+                match = same_kind[0]
                 lost.remove(match)
                 await self._started(action["key"], match["action_id"], match["ready_at"])
                 await self.tell("RESULT", "The unanswered request had worked", "Found it in the city's case file")
@@ -313,15 +315,17 @@ class CaseFile:
         return found
 
     async def finish(self, action: dict, result: dict) -> bool:
-        """Store a result. False if it was stored before, so that it is handled once."""
-        changed = await db.run(
-            "UPDATE actions SET status = 'DONE', result = %s WHERE key = %s AND status <> 'DONE'",
-            db.json(result),
-            action["key"],
-        )
-        if changed:
-            await self._use_result(action["request"], result, action["ready_at"] or self.run.now())
-        return bool(changed)
+        """Use a result once. False if that happened before. The caller holds the case's lock.
+
+        The action counts as done only after its effect is stored. If we stop in between, the result is
+        read from the city again, and storing the same effect twice changes nothing.
+        """
+        known = await db.row("SELECT status FROM actions WHERE key = %s", action["key"])
+        if known["status"] == "DONE":
+            return False
+        await self._use_result(action["request"], result, action["ready_at"] or self.run.now())
+        await db.run("UPDATE actions SET status = 'DONE', result = %s WHERE key = %s", db.json(result), action["key"])
+        return True
 
     async def _use_result(self, request: dict, result: dict, since: datetime) -> None:
         kind = request["type"]
@@ -400,23 +404,21 @@ class CaseFile:
             elif bank not in target:
                 target.append(bank)
 
-    @property
-    def standing_guard(self) -> bool:
-        return GUARD in self.state.notes
-
-    async def stand_guard(self) -> None:
-        self.state.notes.append(GUARD)
-        await self.save()
-
-    async def reply(self, message_id: str, text: str) -> None:
-        await reply(self.run, message_id, text, self.pk)
+    async def leave_unfinished(self) -> None:
+        """The run ended first. The record must not claim that the city has our answer."""
+        self.status = "UNFINISHED"
+        await db.run("UPDATE cases SET status = 'UNFINISHED' WHERE id = %s", self.pk)
+        await self.tell("ERROR", "The run ended before this case was closed")
 
     async def close(self, outcome: str, to_caller: str, to_bank: str, reason: str, evidence: list[str]) -> None:
         body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
         try:
             await self.run.city.close_case(self.run.run_id, self.case_id, body)
         except CityError as error:
-            if error.code not in ("CASE_CLOSED", "RUN_FINISHED"):
+            if error.code == "RUN_FINISHED":
+                await self.leave_unfinished()
+                return
+            if error.code != "CASE_CLOSED":
                 raise
         self.status = "CLOSED"
         await db.run(
@@ -472,7 +474,7 @@ async def tell(
 
 
 async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None) -> None:
-    """Answer a caller, and keep the answer. A bank that is down gets it a little later."""
+    """Answer a caller. It counts as sent only when the city took it; otherwise the event is tried again."""
     for wait in (1, 2, 3):
         try:
             await run.city.reply(run.run_id, message_id, text)
@@ -481,8 +483,10 @@ async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None
             await asyncio.sleep(wait)
         except CityError as error:
             if error.status < 500:
-                log.warning("Reply to %s was refused: %s", message_id, error)
+                await tell(run, "ERROR", "The reply was refused", str(error), message_id=message_id, case_pk=case_pk)
                 return
             await asyncio.sleep(wait)
+    else:
+        raise CityUnreachable(f"The reply to {message_id} did not get through")
     await db.run("UPDATE messages SET reply = %s WHERE run_pk = %s AND id = %s", text, run.pk, message_id)
     await tell(run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk)

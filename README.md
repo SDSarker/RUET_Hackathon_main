@@ -18,7 +18,7 @@ flowchart LR
   Worker --> Desk[Front desk<br/>new case, old case or answer]
   Desk --> Theft[Theft case]
   Desk --> Release[Release case]
-  Theft --> Trace[Trace the money] --> Score[Score each account] --> Freeze[Freeze and guard]
+  Theft --> Trace[Trace the money] --> Score[Score each account] --> Freeze[Freeze and confirm]
   Worker -. reads and writes language .-> LLM[Gemini]
   Rules[Rules in force] --> Freeze
   Theft & Release -- actions --> City
@@ -60,6 +60,8 @@ cd frontend && pnpm install && pnpm dev
 
 Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, and `cd frontend && pnpm build`.
 
+The tests about restarts, lost answers and privacy need a database of their own, which they empty: set `TEST_DATABASE_URL` to a spare PostgreSQL database. Without it they are skipped.
+
 ## What happens when something fails
 
 | Problem | What the service does |
@@ -69,9 +71,10 @@ Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, 
 | A bank gives no answer (504) | It may have worked. We look for the action and ask the banks which requests they received, and only then send it again |
 | Several people report one theft | They join one case. A relative is told only that the report arrived |
 | We restart during a run | Open cases continue, and missed events are read from the inbox |
-| A bank changes its rule | The new document is read at once, and freezes under review are confirmed again. Cases with frozen money stay open until the end of the night for this reason |
+| A bank changes its rule | The old rule stops counting at once. The new document is read, and freezes under review are confirmed again, in closed cases too. Until it is read, no request cites it |
 | A temporary freeze ends | It is renewed early, until the police report is there |
-| Gemini fails | One more try, then a smaller model, then simple rules. The case says that it is unsure |
+| Gemini fails | One more try, then a smaller model, then simple rules. The case says that it is unsure. Money is never released without a checked statement |
+| A reply does not get through | It is not recorded as sent, and is tried again |
 
 ## The code
 

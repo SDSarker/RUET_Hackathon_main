@@ -44,10 +44,25 @@ def proof_for(case: CaseFile, proofs: list[str], account: str, refs: list[str], 
     return evidence + [e for e in (statement, report) if e]
 
 
+async def _rule_is_unread(case: CaseFile, rule: BankRule) -> bool:
+    """A bank changed its rule and we couldn't read it yet. Citing it for the old terms would be a guess."""
+    if not rule.unread:
+        return False
+    names = ", ".join(rule.unread)
+    await case.tell_once(
+        f"unread-{names}", "DECISION", f"Waiting for the new rule of {rule.bank}",
+        "The new document isn't read yet. It is tried again every minute", documents=rule.unread, bank=rule.bank,
+        unsure=f"{names} could not be read yet",
+    )  # fmt: skip
+    return True
+
+
 async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Assessment) -> bool:
     """Take the next step towards freezing this money. False when there is nothing more to try."""
     run, bank = case.run, account.bank
     rule = await run.rule(bank)
+    if await _rule_is_unread(case, rule):
+        return True
     mine = [f for f in await case.freezes() if f["account_id"] == account.id and f["status"] in HOLDING]
     requests = [a for a in await case.actions("REQUEST_FREEZE") if a["request"]["account_id"] == account.id]
     pending = [a for a in requests if a["status"] in OPEN_ACTIONS]
@@ -148,11 +163,13 @@ async def keep_frozen(case: CaseFile, refs_by_account: dict[str, list[str]]) -> 
         if any(a["status"] in OPEN_ACTIONS for a in confirmations):
             waiting = True
             continue
-        refused = sum((a["result"] or {}).get("status") == "REJECTED" for a in confirmations)
+        refused = sum(a["status"] == "FAILED" or (a["result"] or {}).get("status") == "REJECTED" for a in confirmations)
         if refused >= MAX_ATTEMPTS:
             case.doubt(f"{held['bank']} did not confirm the freeze on {held['account_id']}")
             continue
         waiting = True
+        if await _rule_is_unread(case, await case.run.rule(held["bank"])):
+            continue
         refs = refs_by_account.get(held["account_id"], [])
         if not await _confirm(case, held, refs):
             await _renew(case, held, refs)

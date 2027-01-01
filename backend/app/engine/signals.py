@@ -1,7 +1,8 @@
 """Weighs the signs that an account holds stolen money. Plain arithmetic that an officer can check.
 
 No sign is enough alone: City Notice 3 and every bank manual say so. An account is a suspect from
-`FREEZE_AT` points with at least `MIN_SIGNS` signs about the account itself.
+`FREEZE_AT` points with at least `MIN_SIGNS` signs in its own records, one of them strong. What a caller
+says is a claim, so it can tip the balance but never counts as a sign. A liar could freeze anyone otherwise.
 """
 
 from dataclasses import asdict, dataclass
@@ -13,6 +14,8 @@ from app.rules.model import BankRule
 FREEZE_AT = 5
 WATCH_AT = 3
 MIN_SIGNS = 2
+STRONG = 2  # points
+CLAIMS = {"REPORTED", "STATEMENT", "OFFICER_CORRECTION"}  # words, not records
 
 
 @dataclass(frozen=True)
@@ -35,8 +38,8 @@ class Assessment:
 
     @property
     def role(self) -> str:
-        signs = [s for s in self.signals if s.points > 0 and s.name != "REPORTED"]
-        if self.score >= FREEZE_AT and len(signs) >= MIN_SIGNS:
+        signs = [s.points for s in self.signals if s.points > 0 and s.name not in CLAIMS]
+        if self.score >= FREEZE_AT and len(signs) >= MIN_SIGNS and max(signs) >= STRONG:
             return "SUSPECT"
         return "UNCLEAR" if self.score >= WATCH_AT else "INNOCENT"
 

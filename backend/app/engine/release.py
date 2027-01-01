@@ -11,6 +11,7 @@ from app.llm.reading import StatementCheck, check_statement
 from app.llm.writing import write_to_caller
 
 CLOSE_BEFORE_END = 2.5
+RECENT = timedelta(days=7)
 SIM_DOUBT = timedelta(hours=72)  # CN-02 section 4
 
 
@@ -32,7 +33,13 @@ async def advance(case: CaseFile) -> None:
 
     await case.ask("SOURCE_OF_MONEY", "The bank needs the customer's statement of where the money came from")
     await case.ask("TRANSACTION_ID", "To be sure which payment was frozen")
-    verified = await _identity(case, account)
+    try:
+        verified = await _identity(case, account)
+    except LlmUnavailable:
+        case.doubt("The caller's answers could not be checked by the language model")
+        if not ending:
+            raise
+        verified = False
     waiting = [a for a in await case.actions("ASK_CALLER", "SEND_CODE") if a["status"] in OPEN_ACTIONS]
     if waiting and not ending:
         return
@@ -46,12 +53,24 @@ async def advance(case: CaseFile) -> None:
     if payment is None:
         await _refuse(case, "No incoming payment matches the frozen amount", freeze)
         return
-    allowed, why = await _weigh(case, account, payment, source.text if source else "")
+    try:
+        allowed, why = await _weigh(case, account, payment, source.text if source else "")
+    except LlmUnavailable:
+        case.doubt("The statement could not be compared with the records by the language model")
+        if not ending:
+            raise  # the next look tries again; money stays frozen until the statement was checked
+        allowed, why = False, "The statement could not be checked before the end of the night"
     if not allowed:
         await _refuse(case, why, freeze, payment)
         return
     rule = await case.run.rule(account.bank)
-    evidence = [account.id, payment.ref, *([source.evidence_id] if source and source.evidence_id else [])]
+    proof = {"ACCOUNT_CHECK": account.id, "TRACE": payment.ref, "STATEMENT": source.evidence_id if source else None}
+    missing = [p for p in rule.release_proofs or proof if not proof.get(p)]
+    if missing:
+        words = " and ".join(p.replace("_", " ").lower() for p in missing)
+        await _refuse(case, f"{rule.release_cite or account.bank} wants more proof for a release: {words}", freeze, payment)
+        return
+    evidence = [p for p in proof.values() if p]
     documents = [d for d in (rule.release_cite,) if d]
     request = {"type": "RELEASE_FREEZE", "freeze_id": freeze["freeze_id"], "reason": why, "evidence": evidence}
     await case.act(request, f"Ask {account.bank} to release {taka(freeze['amount'])}", why, documents=documents)
@@ -79,6 +98,11 @@ async def _identity(case: CaseFile, account: Account) -> bool:
         return True
     if account.bank not in case.run.connected:
         return False
+    if account.sim_changed and case.run.now() - account.sim_changed <= SIM_DOUBT:
+        case.doubt("The SIM was changed in the last 72 hours, so a code sent to it proves nothing")
+        await case.tell_once("sim", "DECISION", "A one-time code can't prove who this is", "The SIM was just changed",
+                             documents=["CN-02"], evidence=[account.id], bank=account.bank)  # fmt: skip
+        return False
     if not await case.actions("SEND_CODE"):
         why = "The caller isn't logged in as the owner of this account"
         request = {"type": "SEND_CODE", "account_id": account.id}
@@ -89,24 +113,30 @@ async def _identity(case: CaseFile, account: Account) -> bool:
     if not code or not activity:
         return False
     right_code = bool(case.state.code) and (code.reading or {}).get("code") == case.state.code
-    fresh_sim = account.sim_changed and case.run.now() - account.sim_changed <= SIM_DOUBT
-    if fresh_sim:
-        case.doubt("The SIM was changed in the last 72 hours, so a correct code proves nothing")
     check = await _compare(case, account, activity.text, "Recent activity as the caller describes it")
-    return right_code and bool(check) and check.story_fits == "YES"
+    return right_code and check.story_fits == "YES"
 
 
 def _frozen_payment(case: CaseFile, account: Account, freeze: dict) -> Payment | None:
-    claimed = [p for r in case.state.claimed_refs if (p := account.payment(r)) and p.incoming]
-    exact = [p for p in account.payments if p.incoming and p.amount == freeze["amount"]]
-    larger = [p for p in account.payments if p.incoming and p.amount > freeze["amount"]]
-    for choice in ([p for p in exact if p in claimed], exact, claimed, larger):
-        if choice:
-            return choice[-1]  # the newest
+    """The one payment that the freeze holds. A statement about any other payment proves nothing."""
+    claimed = set(case.state.claimed_refs)
+    incoming = [p for p in account.payments if p.incoming]
+    exact = [p for p in incoming if p.amount == freeze["amount"]]
+    larger = [p for p in incoming if p.amount > freeze["amount"]]  # only a part of it was frozen
+    for fitting in (exact, larger):
+        named = [p for p in fitting if p.ref in claimed]
+        if named:
+            return named[-1]  # the newest
+        recent = [p for p in fitting if p.at >= case.run.now() - RECENT] or fitting
+        if len({p.other for p in recent}) == 1:
+            return recent[-1]
+        if recent:
+            case.doubt("Several payments from different senders fit the frozen amount, and the customer named none of them")
+            return None
     return None
 
 
-async def _compare(case: CaseFile, account: Account, statement: str, about: str) -> StatementCheck | None:
+async def _compare(case: CaseFile, account: Account, statement: str, about: str) -> StatementCheck:
     names: dict[str, str] = {}
     for other in dict.fromkeys(p.other for p in reversed(account.payments) if p.other and p.amount >= 1000):
         if len(names) >= 8 or other == "CASH":
@@ -121,11 +151,7 @@ async def _compare(case: CaseFile, account: Account, statement: str, about: str)
     ]
     content = f"Account type {account.type}, opened {account.opened:%Y-%m-%d}.\n" + "\n".join(lines)
     purpose = Purpose("check statement", case.run.pk, case.caller.message_id, case.pk)
-    try:
-        return await check_statement(purpose, f"{about}: {statement}", content)
-    except LlmUnavailable:
-        case.doubt("The statement could not be compared with the records by the language model")
-        return None
+    return await check_statement(purpose, f"{about}: {statement}", content)
 
 
 async def _weigh(case: CaseFile, account: Account, payment: Payment, statement: str) -> tuple[bool, str]:
@@ -145,15 +171,12 @@ async def _weigh(case: CaseFile, account: Account, payment: Payment, statement: 
     )  # fmt: skip
     about = f"The frozen payment of {payment.amount} Tk came from {name} on {payment.at:%Y-%m-%d}. Customer's statement"
     check = await _compare(case, account, statement, about)
-    if check and "NO" in (check.payer_matches, check.story_fits):
+    if "NO" in (check.payer_matches, check.story_fits):
         return False, f"The statement and the records disagree. {check.why}"
     supported = len(alike) >= 2 or shop
-    agrees = check is None or "YES" in (check.payer_matches, check.story_fits)
-    if supported and agrees:
+    if supported and "YES" in (check.payer_matches, check.story_fits):
         habit = f"{name} has paid this account {len(alike)} times before in similar amounts"
-        return True, f"{habit if len(alike) >= 2 else 'The payment fits the normal trade of this business'}. " + (
-            check.why if check else ""
-        )
+        return True, f"{habit if len(alike) >= 2 else 'The payment fits the normal trade of this business'}. {check.why}"
     return False, f"The records don't support the statement: no earlier payments like this from {name}"
 
 

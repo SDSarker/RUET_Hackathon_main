@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, BANKS, clock, taka, usd, useLive, words, type CaseAccount, type CaseDetail, type Step } from "../api";
+import { api, BANKS, clock, taka, usd, useLive, words, type CaseAccount, type CaseDetail, type Line, type Step } from "../api";
 import { caseState, Empty, Loading, Tag } from "../parts/common";
 import { MoneyMap } from "../parts/MoneyMap";
 
@@ -61,19 +61,40 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
                     {f.expires_at && f.status === "ACTIVE" && `, ends ${clock(f.expires_at)}`}</small></li>))}</ul></section>
           )}
           {data.messages.length > 0 && (
-            <section><h2>Messages</h2>{data.messages.map((m) => (
+            <section><h2>Conversation with the caller</h2>{data.messages.map((m) => (
               <article key={m.id} className="message">
                 <p><b>{m.customer}</b> <small>{clock(m.at)}, {m.bank}{m.files > 0 && `, ${m.files} file`}</small></p>
                 <blockquote>{m.text}</blockquote>
                 <p className="hint">{m.summary}</p>
-                {m.reply && <p className="reply">{m.reply}</p>}
+                {m.talk.map((line, i) => <TalkLine key={i} line={line} customer={m.customer} />)}
               </article>))}</section>
           )}
-          {data.message_to_caller && <section><h2>Told the caller</h2><p className="reply">{data.message_to_caller}</p></section>}
           {data.report_to_bank && <section><h2>Report to the bank</h2><p>{data.report_to_bank}</p></section>}
         </div>
       </div>
     </>
+  );
+}
+
+const QUESTIONS: Record<string, string> = {
+  SOURCE_OF_MONEY: "Where did the frozen money come from?", TRANSACTION_ID: "What is the transaction id?",
+  HOW_IT_HAPPENED: "How did it happen?", AMOUNT_AND_TIME: "How much was it, and when?", RECIPIENT: "Who received the money?",
+  PAYMENT_PROOF: "Can you send a proof of the payment?", POLICE_REPORT: "Can you send the police report?",
+  ONE_TIME_CODE: "Which code did we send to your phone?", RECENT_ACTIVITY: "What did you last use the account for?",
+};
+
+/** One turn of the conversation: the caller's words on grey, ours on green. */
+function TalkLine({ line, customer }: { line: Line; customer: string }) {
+  const ours = line.kind === "ASKED" || line.kind === "REPLIED" || line.kind === "CLOSED";
+  const about = words(line.info ?? "").toLowerCase();
+  const label = { ASKED: "asked", AVAILABLE: about, LATER: about, NONE: about, REPLIED: "replied", CLOSED: "final answer" }[line.kind];
+  const text = line.kind === "ASKED" ? QUESTIONS[line.info ?? ""] ?? `Asked for: ${about}`
+    : line.text || (line.kind === "LATER" ? "Will send it later" : line.kind === "NONE" ? "Doesn't have it" : "");
+  return (
+    <div className="turn">
+      <p><b>{ours ? "Golden Hour" : customer}</b> <small>{clock(line.at)}, {label}{line.files > 0 && `, ${line.files} file`}</small></p>
+      {ours ? <p className="reply">{text}</p> : <blockquote>{text}</blockquote>}
+    </div>
   );
 }
 

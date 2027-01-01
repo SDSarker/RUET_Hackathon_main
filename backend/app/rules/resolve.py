@@ -27,8 +27,9 @@ def _rank(document: dict) -> tuple[bool, date]:
 
 def bank_rule(bank: str, documents: list[dict], today: date) -> BankRule:
     """Lay the bank's documents over each other, the strongest last."""
-    result = BankRule(bank=bank)
-    own = [d for d in in_force(documents, today) if d["issuer"] == bank and d.get("rule")]
+    current = in_force(documents, today)
+    result = BankRule(bank=bank, unread=[d["id"] for d in current if d["issuer"] == bank and d.get("unread")])
+    own = [d for d in current if d["issuer"] == bank and d.get("rule")]
     for document in sorted(own, key=_rank):
         rule = DocumentRule.model_validate(document["rule"])
         if not rule.sets_freeze_rules:

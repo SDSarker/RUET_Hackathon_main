@@ -40,7 +40,6 @@ async def case_list(user: User, run: int | None, limit: int = 200) -> list[dict]
                   (SELECT min(expires_at) FROM freezes f WHERE f.case_pk = c.id AND f.status = 'ACTIVE'
                      AND f.kind = 'TEMPORARY') AS freeze_ends,
                   EXISTS (SELECT 1 FROM freezes f WHERE f.case_pk = c.id AND f.status = 'UNDER_REVIEW') AS under_review,
-                  c.state->'notes' ? 'guard' AS on_guard,
                   ARRAY(SELECT account_id FROM case_accounts a WHERE a.case_pk = c.id AND a.bank = %s
                      AND a.role <> 'VICTIM' ORDER BY stolen_in DESC) AS own_accounts,
                   coalesce((SELECT sum(cost_usd) FROM llm_calls l WHERE l.case_pk = c.id), 0)::float AS cost_usd
@@ -63,7 +62,7 @@ def _shape_listed(case: dict, bank: str | None) -> dict:
         case["title"] = (
             f"Stolen money traced to {' and '.join(own) or 'your bank'}" if case["kind"] == "THEFT" else "Release request"
         )
-        case["unsure"] = [u for u in map(lambda t: mask_text(t, bank), case["unsure"]) if "••" not in u]
+        case["unsure"] = [u for u in case["unsure"] if set(_ACCOUNT.findall(u)) & set(own) and mask_text(u, bank) == u]
     else:
         case["unsure"] = [mask_text(u, bank) for u in case["unsure"]]
     case["home_bank"] = home
@@ -89,7 +88,7 @@ async def case_detail(user: User, case_pk: int) -> dict | None:
         "llm_calls": cost["calls"],
         "message_to_caller": case["message_to_caller"] if home else None,
         "report_to_bank": mask_text(case["report_to_bank"] or "", bank) if home else None,
-        "messages": await _messages(case_pk) if home else [],
+        "messages": await _messages(case_pk, bank) if home else [],
         "steps": await _steps(case_pk, bank, home),
         "accounts": await _accounts(case_pk, bank),
         "flows": await _flows(case_pk, bank),
@@ -98,13 +97,65 @@ async def case_detail(user: User, case_pk: int) -> dict | None:
     }
 
 
-async def _messages(case_pk: int) -> list[dict]:
-    return await db.rows(
+async def _messages(case_pk: int, bank: str | None) -> list[dict]:
+    messages = await db.rows(
         """SELECT id, bank, at, reply, payload->>'text' AS text, payload->'customer'->>'name' AS customer,
                   understanding->>'summary' AS summary, jsonb_array_length(payload->'attachments') AS files
            FROM messages WHERE case_pk = %s ORDER BY at""",
         case_pk,
     )
+    talk = await _conversation(case_pk)
+    return [shape_message(m | {"talk": talk.get(m["id"], [])}, bank) for m in messages]
+
+
+async def _conversation(case_pk: int) -> dict[str, list[dict]]:
+    """What was said after each message: our questions, the caller's answers and our replies, oldest first."""
+    found = await db.rows(
+        """SELECT s.detail->>'message_id' AS message, s.at, 'ASKED' AS kind, s.detail->>'info' AS info, '' AS text, 0 AS files
+             FROM steps s WHERE s.case_pk = %(case)s AND s.kind = 'ACTION' AND s.detail ? 'info'
+           UNION ALL
+           SELECT a.request->>'message_id', a.ready_at, a.result->>'status', a.request->>'info', coalesce(a.result->>'text', ''),
+                  coalesce(jsonb_array_length(a.result->'attachments'), 0)
+             FROM actions a WHERE a.case_pk = %(case)s AND a.type = 'ASK_CALLER' AND a.status = 'DONE'
+           UNION ALL
+           SELECT m.id, e.at, 'AVAILABLE', e.payload->>'info', e.payload->>'text', jsonb_array_length(e.payload->'attachments')
+             FROM events e JOIN messages m ON m.run_pk = e.run_pk AND m.id = e.payload->>'message_id'
+             WHERE m.case_pk = %(case)s AND e.kind = 'CALLER_UPDATE'
+           UNION ALL
+           SELECT s.message_id, s.at, 'REPLIED', NULL, s.reason, 0
+             FROM steps s WHERE s.case_pk = %(case)s AND s.title = 'Replied to the caller'
+           UNION ALL
+           SELECT c.state->'reporters'->0->>'message_id', c.closed_at, 'CLOSED', NULL, c.message_to_caller, 0
+             FROM cases c WHERE c.id = %(case)s AND c.status = 'CLOSED' AND c.message_to_caller IS NOT NULL
+           ORDER BY at""",
+        case=case_pk,
+    )
+    talk: dict[str, list[dict]] = {}
+    for line in found:
+        if line["info"] == "ONE_TIME_CODE" and line["text"]:
+            line["text"] = "(a one-time code)"  # a code is a secret, also from an officer
+        talk.setdefault(line.pop("message"), []).append(line)
+    return talk
+
+
+def shape_message(message: dict, bank: str | None) -> dict:
+    """A relative may write from another bank. That bank's customer stays that bank's secret."""
+    if bank in (None, message["bank"]):
+        for line in message["talk"]:
+            line["text"] = mask_text(line["text"], bank)
+        return message
+    hidden = {"customer": f"A customer of {message['bank']}", "text": HIDDEN_REASON, "summary": "", "reply": None, "files": 0,
+              "talk": []}  # fmt: skip
+    return message | hidden
+
+
+def shape_flow(flow: dict, bank: str | None) -> dict:
+    """A transfer between two other banks is known by its amount only, not by an id that could be looked up."""
+    if bank not in (None, flow["from_bank"], flow["to_bank"]):
+        flow["ref"] = f"{flow['from_bank']} to {flow['to_bank']}, {flow['at']:%H:%M:%S}"
+    for side in ("from_account", "to_account"):
+        flow[side] = mask_account(flow[side], bank)
+    return flow
 
 
 async def _steps(case_pk: int, bank: str | None, home: bool) -> list[dict]:
@@ -150,10 +201,7 @@ async def _accounts(case_pk: int, bank: str | None) -> list[dict]:
 
 async def _flows(case_pk: int, bank: str | None) -> list[dict]:
     flows = await db.rows("SELECT * FROM case_flows WHERE case_pk = %s ORDER BY at, ref", case_pk)
-    for flow in flows:
-        for side in ("from_account", "to_account"):
-            flow[side] = mask_account(flow[side], bank)
-    return flows
+    return [shape_flow(flow, bank) for flow in flows]
 
 
 async def _freezes(case_pk: int, bank: str | None) -> list[dict]:

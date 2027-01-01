@@ -50,6 +50,15 @@ class Run:
         real = (datetime.now(UTC) - self.clock_started).total_seconds()
         return (self.starts_at + timedelta(minutes=real / self.seconds_per_minute)).astimezone(DHAKA)
 
+    async def sync_clock(self) -> None:
+        """Set the clock by the city's own time. Our time of hearing about the start can be late."""
+        state = await self.city.run(self.run_id)
+        if state["status"] != "RUNNING" or not self.starts_at:
+            return
+        gone = (datetime.fromisoformat(state["at"]) - self.starts_at).total_seconds() / 60
+        self.clock_started = datetime.now(UTC) - timedelta(seconds=self.city_minutes(gone))
+        await db.run("UPDATE runs SET clock_started = %s WHERE id = %s", self.clock_started, self.pk)
+
     def minutes_left(self) -> float:
         return (self.ends_at - self.now()).total_seconds() / 60
 
