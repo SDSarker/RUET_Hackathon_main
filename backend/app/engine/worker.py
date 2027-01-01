@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from itertools import count
 
 from app import db
 from app.city.client import CityClient, CityError, CityUnreachable
@@ -362,7 +363,9 @@ class RunWorker:
             try:
                 if case.status == "UNFINISHED":
                     return
-                if case.status != "OPEN":
+                if case.status == "OPEN" and case.closing:
+                    await case.close_again()  # it may be closed already, so nothing else is decided before that is clear
+                elif case.status != "OPEN":
                     await theft.review_after_close(case)
                 elif case.kind == "THEFT":
                     await theft.advance(case)
@@ -522,7 +525,7 @@ class Engine:
 
     async def _sort(self, event: dict) -> None:
         """Put an event of unclear origin into its run. Until that works it stays in `unplaced_events`."""
-        for attempt in range(LAST_READS):
+        for attempt in count():
             async with self._sorting:
                 placed = await self._place(event)
             if placed:
@@ -530,8 +533,7 @@ class Engine:
                     "DELETE FROM unplaced_events WHERE city_url = %s AND payload = %s", settings().city_url, db.json(event)
                 )
                 return
-            await asyncio.sleep(min(2**attempt, RECONCILE_EVERY))
-        log.error("Event %s of %s can't be placed in a run; it is tried again after a restart", event["n"], event["run_id"])
+            await asyncio.sleep(min(2 ** min(attempt, 10), RECONCILE_EVERY))
 
     async def _place(self, event: dict) -> bool:
         """The newest run's inbox tells whether the event is from there. If not, an earlier run that misses it gets it."""
@@ -608,11 +610,11 @@ class Engine:
                 return
 
     async def _is_complete(self, pk: int) -> bool:
-        """Whether every event from number 1 up to the end is stored and handled, without a gap."""
-        events = await db.rows("SELECT n, kind, handled_at FROM events WHERE run_pk = %s ORDER BY n", pk)
+        """Whether every event from number 1 up to the end is stored and handled, without a gap or an error."""
+        events = await db.rows("SELECT n, kind, error, handled_at FROM events WHERE run_pk = %s ORDER BY n", pk)
         last = next((e["n"] for e in events if e["kind"] == "RUN_ENDED"), None)
         until = [e["n"] for e in events if last and e["n"] <= last]
-        return last is not None and until == list(range(1, last + 1)) and all(e["handled_at"] for e in events)
+        return last is not None and until == list(range(1, last + 1)) and all(e["handled_at"] and not e["error"] for e in events)
 
     async def _read_missed(self, worker: RunWorker, whole: bool) -> bool:
         """Ask for what comes after the last number up to which nothing is missing.

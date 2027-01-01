@@ -46,6 +46,14 @@ async def transaction():
         yield connection
 
 
+@asynccontextmanager
+async def snapshot():
+    """A connection whose queries all see the same moment, whatever is written in between."""
+    async with transaction() as connection:
+        await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        yield connection
+
+
 async def rows(query: str, *args: Any, **named: Any) -> list[dict]:
     async with _pool.connection() as connection:
         cursor = await connection.execute(query, named or args)

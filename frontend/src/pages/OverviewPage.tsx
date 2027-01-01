@@ -4,11 +4,16 @@ import { Empty, Loading, Tag } from "../parts/common";
 
 type Overview = {
   documents: number;
-  runs: { id: number; run_id: string; status: string; messages: number; cases: number; open_cases: number; frozen: number; cost_usd: number }[];
+  runs: { id: number; run_id: string; status: string; messages: number; events: number; events_failed: number; events_waiting: number; events_unclear: number; incomplete: boolean; cases: number; open_cases: number; frozen: number; cost_usd: number }[];
   banks: { bank: string; cases: number; freezes: number; frozen: number; failures: number }[];
   cost: { total_usd: number; calls: number; failed: number; preparation_usd: number };
   cost_by_purpose: { purpose: string; model: string; calls: number; cost_usd: number; milliseconds: number }[];
 };
+
+/** What is not fine about the events of a run. Nothing to say is the usual case. */
+const eventState = (r: Overview["runs"][number]) =>
+  [[r.events_waiting, "waiting"], [r.events_failed, "failed"], [r.events_unclear, "of unclear origin"]]
+    .filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(", ");
 
 export function OverviewPage() {
   const { data, error } = useLive<Overview>("/admin/overview", 5);
@@ -22,9 +27,10 @@ export function OverviewPage() {
       <h2>Runs</h2>
       {!data.runs.length ? <Empty>No run yet. Banks connect here when Byte City starts one.</Empty> : (
         <div className="table-wrap"><table>
-          <thead><tr><th>Run</th><th>State</th><th className="num">Messages</th><th className="num">Cases</th><th className="num">Still open</th><th className="num">Frozen</th><th className="num">LLM cost</th></tr></thead>
+          <thead><tr><th>Run</th><th>State</th><th className="num">Events</th><th className="num">Messages</th><th className="num">Cases</th><th className="num">Still open</th><th className="num">Frozen</th><th className="num">LLM cost</th></tr></thead>
           <tbody>{data.runs.slice(0, 10).map((r) => (
-            <tr key={r.id}><td>{r.run_id}<small>no. {r.id}</small></td><td><Tag code={r.status} /></td><td className="num">{r.messages}</td>
+            <tr key={r.id}><td>{r.run_id}<small>no. {r.id}</small></td><td><Tag code={r.status} />{r.incomplete && <small>Events are missing</small>}</td>
+              <td className="num">{r.events}<small>{eventState(r)}</small></td><td className="num">{r.messages}</td>
               <td className="num">{r.cases}</td><td className="num">{r.open_cases}</td><td className="num">{taka(r.frozen)}</td><td className="num">{usd(r.cost_usd)}</td></tr>))}</tbody>
         </table></div>)}
       <h2>Banks</h2>

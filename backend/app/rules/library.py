@@ -3,6 +3,7 @@
 import asyncio
 import io
 import logging
+import re
 from datetime import date
 
 from pydantic import BaseModel, ValidationError
@@ -15,6 +16,8 @@ from app.rules.model import BankRule, DocumentRule
 from app.rules.resolve import bank_rule, in_force
 
 log = logging.getLogger(__name__)
+STORE_CHANGE = """INSERT INTO run_documents (run_pk, id, document, at) VALUES (%s, %s, %s, %s)
+                  ON CONFLICT (run_pk, id) DO UPDATE SET document = EXCLUDED.document"""
 SCANNED_BELOW = 200  # a PDF with fewer characters than this is a picture of a page
 
 READ_RULE = """You read one document of a bank and write down its rules about FRAUD FREEZES.
@@ -58,8 +61,8 @@ async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose)
     header = f"Document {document['id']} from {document['issuer']}: {document['title']}"
     rule = await ask(purpose, READ_RULE, f"{header}\n\n{body}", DocumentRule)
     for terms in filter(None, (rule.permanent, rule.temporary)):
-        if terms.cite not in f"{header}\n{body}":
-            raise UnclearRule(f"The rule read from {document['id']} cites {terms.cite!r}, which isn't in the document")
+        if terms.cite != document["id"] and terms.cite not in await _named_documents(body):
+            raise UnclearRule(f"The rule read from {document['id']} cites {terms.cite!r}, which is no document that it names")
     return {
         "id": document["id"],
         "issuer": document["issuer"],
@@ -71,6 +74,12 @@ async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose)
         "is_pdf": document["body"] is None,
         "rule": rule.model_dump() if rule.sets_freeze_rules else None,
     }
+
+
+async def _named_documents(text: str) -> set[str]:
+    """The ids of known documents that a text names, as whole words."""
+    known = await db.rows("SELECT id FROM expected_documents UNION SELECT id FROM documents UNION SELECT id FROM run_documents")
+    return {d["id"] for d in known} & set(re.findall(r"[\w-]+", text))
 
 
 async def prepare_library(city: CityClient) -> int:
@@ -112,14 +121,14 @@ def is_valid(rule: dict | None) -> bool:
 
 
 async def missing_documents(issuer: str | None = None) -> list[str]:
-    """Documents that the city lists and that aren't prepared, of one issuer or of all."""
+    """Documents that aren't ready: the city lists them, and they aren't read yet or their rule can't be used."""
     found = await db.rows(
-        """SELECT e.id FROM expected_documents e LEFT JOIN documents d ON d.id = e.id
-           WHERE d.id IS NULL AND (%s::text IS NULL OR e.issuer = %s) ORDER BY e.id""",
+        """SELECT coalesce(e.id, d.id) AS id, d.id IS NULL AS absent, d.rule FROM expected_documents e
+           FULL JOIN documents d ON d.id = e.id WHERE %s::text IS NULL OR coalesce(e.issuer, d.issuer) = %s ORDER BY 1""",
         issuer,
         issuer,
     )
-    return [d["id"] for d in found]
+    return [d["id"] for d in found if d["absent"] or not is_valid(d["rule"])]
 
 
 async def run_library(run_pk: int) -> list[dict]:
@@ -162,15 +171,18 @@ async def readable_by(run_pk: int | None, bank: str, today: date) -> list[dict]:
 
 
 async def apply_rule_change(run_pk: int, event: dict) -> None:
-    """Store a rule change for this run only. The new document counts as unread until `read_changes`."""
-    await db.run(
-        """INSERT INTO run_documents (run_pk, id, withdrawn, at) VALUES (%s, %s, true, %s)
-           ON CONFLICT (run_pk, id) DO UPDATE SET withdrawn = true""",
-        run_pk,
-        event["withdrawn"],
-        event["at"],
-    )
-    await _store_change(run_pk, _unread(event["document"]), event["at"])
+    """Store a rule change for this run only. The new document counts as unread until `read_changes`.
+
+    Both halves are stored together: between them the bank would seem to have no rule, or two.
+    """
+    new = _unread(event["document"])
+    async with db.transaction() as connection:
+        await connection.execute(
+            """INSERT INTO run_documents (run_pk, id, withdrawn, at) VALUES (%s, %s, true, %s)
+               ON CONFLICT (run_pk, id) DO UPDATE SET withdrawn = true""",
+            (run_pk, event["withdrawn"], event["at"]),
+        )
+        await connection.execute(STORE_CHANGE, (run_pk, new["id"], db.json(new), event["at"]))
 
 
 async def read_changes(run_pk: int, run: str, city: CityClient) -> bool:
@@ -196,11 +208,4 @@ def _unread(document: dict) -> dict:
 
 
 async def _store_change(run_pk: int, row: dict, at: str) -> None:
-    await db.run(
-        """INSERT INTO run_documents (run_pk, id, document, at) VALUES (%s, %s, %s, %s)
-           ON CONFLICT (run_pk, id) DO UPDATE SET document = EXCLUDED.document""",
-        run_pk,
-        row["id"],
-        db.json(row),
-        at,
-    )
+    await db.run(STORE_CHANGE, run_pk, row["id"], db.json(row), at)

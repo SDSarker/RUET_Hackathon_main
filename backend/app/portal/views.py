@@ -6,6 +6,7 @@ amounts, and whether money was frozen. Names, reasons and signals about another 
 with that bank (City Notice 2: seeing a record is not permission to share it). Admins see everything.
 """
 
+import hashlib
 import re
 
 from app import db
@@ -100,7 +101,6 @@ async def case_detail(user: User, case_pk: int) -> dict | None:
         "SELECT coalesce(sum(cost_usd), 0)::float AS usd, count(*) AS calls FROM llm_calls WHERE case_pk = %s", case_pk
     )
     messages = await _messages(case_pk, bank) if home else []
-    keys = await _account_keys(case_pk)
     return listed | {
         "viewer_is_home": home,
         "cost_usd": cost["usd"],
@@ -109,9 +109,7 @@ async def case_detail(user: User, case_pk: int) -> dict | None:
         "report_to_bank": mask_text(case["report_to_bank"] or "", bank) if home else None,
         "messages": messages,
         "steps": await _steps(case_pk, bank, home),
-        "accounts": await _accounts(case_pk, bank, keys),
-        "flows": await _flows(case_pk, bank, keys),
-        "freezes": await _freezes(case_pk, bank, keys),
+        **await _trail(case_pk, bank),
         "linked": await _linked(case_pk, case["run_pk"], bank),
     }
 
@@ -184,18 +182,6 @@ def shape_message(message: dict, bank: str | None) -> dict:
     return message | hidden
 
 
-async def _account_keys(case_pk: int) -> dict[str, str]:
-    """A key for each account in a case. Two shortened numbers can look the same, and the keys still tell them apart."""
-    found = await db.rows(
-        """SELECT account_id FROM (SELECT account_id FROM case_accounts WHERE case_pk = %(case)s
-             UNION SELECT from_account FROM case_flows
-             WHERE case_pk = %(case)s UNION SELECT to_account FROM case_flows WHERE case_pk = %(case)s
-           UNION SELECT account_id FROM freezes WHERE case_pk = %(case)s) AS a ORDER BY md5(account_id)""",
-        case=case_pk,
-    )
-    return {a["account_id"]: f"account-{number}" for number, a in enumerate(found, 1)}
-
-
 def shape_flow(flow: dict, bank: str | None) -> dict:
     """A transfer between two other banks is known by its amount only, not by an id that could be looked up."""
     if bank not in (None, flow["from_bank"], flow["to_bank"]):
@@ -231,31 +217,35 @@ async def _steps(case_pk: int, bank: str | None, home: bool) -> list[dict]:
     return shown
 
 
-async def _accounts(case_pk: int, bank: str | None, keys: dict[str, str]) -> list[dict]:
-    accounts = await db.rows(
-        """SELECT a.*, k.should_be AS corrected_to, k.reason AS correction FROM case_accounts a
-           LEFT JOIN corrections k USING (case_pk, account_id) WHERE a.case_pk = %s ORDER BY stolen_in DESC""",
-        case_pk,
-    )
-    for account in accounts:
-        account["key"] = keys[account["account_id"]]
-        account["own"] = bank is None or account["bank"] == bank
-        if not account["own"]:
-            account |= {"signals": [], "score": None, "role": "VICTIM" if account["role"] == "VICTIM" else "INVOLVED",
-                        "corrected_to": None, "correction": None}  # fmt: skip
-        account["account_id"] = mask_account(account["account_id"], bank)
-    return accounts
+async def _trail(case_pk: int, bank: str | None) -> dict[str, list[dict]]:
+    """Accounts, transfers and freezes as they were at one moment: the engine may be writing right now.
+
+    Each account gets a key. Two shortened numbers can look the same, and the keys still tell them apart.
+    """
+    async with db.snapshot() as connection:
+        accounts, flows, freezes = [await (await connection.execute(query, (case_pk,))).fetchall() for query in (
+            """SELECT a.*, k.should_be AS corrected_to, k.reason AS correction FROM case_accounts a
+               LEFT JOIN corrections k USING (case_pk, account_id) WHERE a.case_pk = %s ORDER BY stolen_in DESC""",
+            "SELECT * FROM case_flows WHERE case_pk = %s ORDER BY at, ref",
+            "SELECT * FROM freezes WHERE case_pk = %s ORDER BY at",
+        )]  # fmt: skip
+    ids = {a["account_id"] for a in (*accounts, *freezes)} | {f[end] for f in flows for end in ("from_account", "to_account")}
+    # Sorted by a hash, so that the order of the keys says nothing about the numbers.
+    keys = {i: f"account-{n}" for n, i in enumerate(sorted(ids, key=lambda i: hashlib.sha256(i.encode()).hexdigest()), 1)}
+    return {
+        "accounts": [shape_account(a | {"key": keys[a["account_id"]]}, bank) for a in accounts],
+        "flows": [shape_flow(f | {"from_key": keys[f["from_account"]], "to_key": keys[f["to_account"]]}, bank) for f in flows],
+        "freezes": [f | {"account_id": mask_account(f["account_id"], bank), "key": keys[f["account_id"]]} for f in freezes],
+    }
 
 
-async def _flows(case_pk: int, bank: str | None, keys: dict[str, str]) -> list[dict]:
-    flows = await db.rows("SELECT * FROM case_flows WHERE case_pk = %s ORDER BY at, ref", case_pk)
-    ends = [{"from_key": keys[flow["from_account"]], "to_key": keys[flow["to_account"]]} for flow in flows]
-    return [shape_flow(flow, bank) | ids for flow, ids in zip(flows, ends, strict=True)]
-
-
-async def _freezes(case_pk: int, bank: str | None, keys: dict[str, str]) -> list[dict]:
-    freezes = await db.rows("SELECT * FROM freezes WHERE case_pk = %s ORDER BY at", case_pk)
-    return [f | {"account_id": mask_account(f["account_id"], bank), "key": keys[f["account_id"]]} for f in freezes]
+def shape_account(account: dict, bank: str | None) -> dict:
+    """Of another bank's account, only that it was involved."""
+    account["own"] = bank is None or account["bank"] == bank
+    if not account["own"]:
+        account |= {"signals": [], "score": None, "role": "VICTIM" if account["role"] == "VICTIM" else "INVOLVED",
+                    "corrected_to": None, "correction": None}  # fmt: skip
+    return account | {"account_id": mask_account(account["account_id"], bank)}
 
 
 async def _linked(case_pk: int, run_pk: int, bank: str | None) -> list[dict]:

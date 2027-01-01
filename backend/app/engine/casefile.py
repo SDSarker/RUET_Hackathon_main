@@ -496,15 +496,19 @@ class CaseFile:
 
     async def _closed(self, outcome: str) -> None:
         body, reason = self.closing["body"], self.closing["reason"]
-        if outcome != body["outcome"]:
-            self.doubt(f"The city's record says {outcome}, and we had meant {body['outcome']}")
+        to_caller, to_bank = body["message_to_caller"], body["report_to_bank"]
+        if outcome != body["outcome"]:  # then our words belong to another ending, and nobody may think they were sent
+            self.doubt(
+                f"The city closed this case as {outcome}. We had sent {body['outcome']}, so what the caller read isn't known"
+            )
+            to_caller, to_bank = None, None
         self.status, self.outcome, self.closing = "CLOSED", outcome, None
         await db.run(
             """UPDATE cases SET status = 'CLOSED', outcome = %s, message_to_caller = %s, report_to_bank = %s,
                                 closed_at = %s, closing = NULL WHERE id = %s""",
             outcome,
-            body["message_to_caller"],
-            body["report_to_bank"],
+            to_caller,
+            to_bank,
             self.run.now(),
             self.pk,
         )

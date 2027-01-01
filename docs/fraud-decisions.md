@@ -28,11 +28,11 @@ Only payments that are large next to what arrived carry stolen money on. Otherwi
 
 ## More than one stolen payment
 
-Thieves often empty an account in several payments. When the caller names one of them and the amount is not complete, we look for others: minutes apart, and to somebody who was never paid before. They count only if they fit the missing amount together. If more than one choice fits, none is counted and we ask the caller.
+Thieves often empty an account in several payments. When the caller names one of them and the amount is not complete, we look for others: minutes apart, and to somebody who was never paid before. They count only if they make up the missing amount in one certain way, so what we count as stolen never passes what the caller lost by more than rounding (5 %). When the caller gave no total, the receiver's own records must already make that account a suspect. Otherwise we ask the caller, and count nothing more until they answer.
 
 ## Corrections by officers
 
-When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. The same account gets 5 points less, or more, in a later case. Another account of the same type with similar signs gets 1, so that one customer's story can't stop the freeze of the next clear theft. The case shows the correction, where it came from, and the score before and after. It changes the balance but can't decide alone: it never counts as one of the two signs.
+When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. It is for later cases, not for the one in which it was written. The same account gets 5 points less, or more. Another account of the same type with similar signs gets 1, so that one customer's story can't stop the freeze of the next clear theft. The case shows the correction, where it came from, and the score before and after. It changes the balance but can't decide alone: it never counts as one of the two signs.
 
 ## Bank rules
 

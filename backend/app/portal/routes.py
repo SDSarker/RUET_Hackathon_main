@@ -77,6 +77,7 @@ async def correct(user: Officer, case_pk: int, form: Correction) -> dict:
         """INSERT INTO corrections (case_pk, account_id, bank, was_role, should_be, reason, signals, account_type, user_id)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
            ON CONFLICT (case_pk, account_id) DO UPDATE SET should_be = EXCLUDED.should_be, reason = EXCLUDED.reason,
+             was_role = EXCLUDED.was_role, signals = EXCLUDED.signals, account_type = EXCLUDED.account_type,
              user_id = EXCLUDED.user_id, at = now()""",
         case_pk,
         form.account_id,
@@ -159,6 +160,11 @@ async def overview(user: Admin) -> dict:
         "runs": await db.rows(
             """SELECT r.id, r.run_id, r.status, r.created_at, r.seconds_per_minute,
                  (SELECT count(*) FROM messages m WHERE m.run_pk = r.id) AS messages,
+                 (SELECT count(*) FROM events e WHERE e.run_pk = r.id) AS events,
+                 (SELECT count(*) FROM events e WHERE e.run_pk = r.id AND e.error IS NOT NULL) AS events_failed,
+                 (SELECT count(*) FROM events e WHERE e.run_pk = r.id AND e.handled_at IS NULL) AS events_waiting,
+                 (SELECT count(*) FROM unplaced_events u WHERE u.city_url = r.city_url AND u.payload->>'run_id' = r.run_id)
+                    AS events_unclear, r.status = 'ENDED' AND r.complete IS FALSE AS incomplete,
                  (SELECT count(*) FROM cases c WHERE c.run_pk = r.id) AS cases,
                  (SELECT count(*) FROM cases c WHERE c.run_pk = r.id AND c.status = 'OPEN') AS open_cases,
                  (SELECT coalesce(sum(amount), 0) FROM freezes f WHERE f.run_pk = r.id
