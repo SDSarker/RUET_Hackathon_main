@@ -12,6 +12,7 @@ import { NoticesPage } from "./pages/NoticesPage";
 import { OfficersPage, type Officer } from "./pages/OfficersPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { Guard } from "./parts/common";
+import { Wordmark } from "./parts/Scene";
 import { SignIn, SignUp, Welcome } from "./pages/SignIn";
 
 const ADMIN_LINKS = [["/admin", "Overview"], ["/admin/cases", "Cases"], ["/admin/messages", "Questions"], ["/admin/officers", "Bank access"], ["/admin/failures", "Failures"]];
@@ -51,7 +52,7 @@ function Panel({ user, onSignedOut }: { user: User; onSignedOut: () => void }) {
   return (
     <div className={`panel ${isAdmin ? "admin" : "bank"}`}>
       <header className="rail-nav">
-        <p className="brand">Golden Hour <span>{isAdmin ? "Admin panel" : BANKS[user.bank!]}</span></p>
+        <p className="brand"><Wordmark /> <span>{isAdmin ? "Admin panel" : BANKS[user.bank!]}</span></p>
         {allowed && (
           <nav aria-label="Main">
             {(isAdmin ? ADMIN_LINKS : BANK_LINKS).map(([to, label]) => (
