@@ -16,6 +16,16 @@ LANGUAGES = {
     "ENGLISH": "simple English",
 }
 
+# The first answer to a report. It is fixed text, so it is free, immediate and can't say anything wrong.
+RECEIVED = {
+    "BANGLA": "আপনার বার্তা পেয়েছি, এখনই খতিয়ে দেখছি। আমরা আপনাকে কয়েকটি প্রশ্ন করতে পারি। "
+    "আপনার PIN, পাসওয়ার্ড বা কোড ফোনে কাউকে বলবেন না।",
+    "BANGLISH": "Apnar message peyechi, ekhoni khotiye dekhchi. Amra apnake koyekti proshno korte pari. "
+    "Apnar PIN, password ba code phone-e kauke bolben na.",
+    "ENGLISH": "We have your message and are looking into it now. We may ask you a few questions. "
+    "Never tell your PIN, password or a code to anyone on the phone.",
+}
+
 WRITE = """You write one short message from a bank's fraud service to a customer.
 Write in {language}. Be warm, calm and direct: two to five short sentences, no headings, no lists.
 Say only what is in the facts. Add no promise, no cause and no number of your own.

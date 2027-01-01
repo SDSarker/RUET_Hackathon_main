@@ -13,6 +13,7 @@ from app.city.client import CityError, CityUnreachable
 from app.config import settings
 from app.engine import casefile, theft
 from app.engine.casefile import CaseFile, CaseState, Reporter
+from app.engine.intake import FrontDesk
 from app.engine.run import Run
 from app.engine.theft import _lift_own_freezes, _respect_releases
 from app.engine.trace import Flow, Trace
@@ -262,3 +263,34 @@ async def test_the_case_shows_the_whole_conversation_in_order(case):
     assert [line["kind"] for line in talk] == ["ASKED", "ASKED", "AVAILABLE", "AVAILABLE", "CLOSED"]
     assert {"from my brother", "(a one-time code)", "It stays frozen"} <= {line["text"] for line in talk}
     assert "482913" not in str(talk)
+
+
+async def test_a_temporary_freeze_shows_its_end_in_city_time(case):
+    action = await add_action(case, "REQUEST_FREEZE", account_id="BC-2", amount=5000, basis="DOC")
+    await db.run("UPDATE actions SET ready_at = '2027-01-01T17:21:00+00:00'")  # 23:21 in the city
+    action = (await case.actions("REQUEST_FREEZE"))[0]
+    await case.finish(action, {"status": "ACCEPTED", "freeze_id": "FZ-9", "kind": "TEMPORARY"})
+    told = await db.row("SELECT title FROM steps WHERE title LIKE 'Frozen%%'")
+    assert "until 23:51" in told["title"]
+
+
+async def test_whoever_opens_a_case_hears_from_us_once(case, monkeypatch):
+    await db.run(
+        """INSERT INTO messages (run_pk, id, bank, customer_id, payload, case_pk, at)
+           VALUES (%s, 'MSG-1', 'BCB', 'C-1', '{}', %s, %s)""",
+        case.run.pk, case.pk, NOW,
+    )  # fmt: skip
+    sent = []
+
+    async def take(_run, message_id, text):
+        sent.append((message_id, text))
+
+    monkeypatch.setattr(case.run.city, "reply", take)
+    desk = FrontDesk(case.run, {case.pk: case})
+    for message_id in ("MSG-1", "MSG-1", "MSG-2"):  # a repeated event, and a message that only joined
+        await desk.acknowledge(case, message_id)
+    assert [message_id for message_id, _ in sent] == ["MSG-1"]
+    case.status = "CLOSED"
+    await db.run("UPDATE messages SET reply = NULL")
+    await desk.acknowledge(case, "MSG-1")
+    assert len(sent) == 1

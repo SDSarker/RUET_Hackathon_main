@@ -131,7 +131,8 @@ class RunWorker:
     async def _on_message(self, event: dict) -> None:
         case = await self.desk.handle(event)
         if case:
-            await self._look(case)
+            await self._look(case)  # the money first, then the words
+            await self.desk.acknowledge(case, event["id"])
 
     async def _on_action_result(self, event: dict) -> None:
         action = await self._action(event["action_id"])

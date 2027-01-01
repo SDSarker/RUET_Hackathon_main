@@ -12,7 +12,7 @@ from app.engine.signals import taka
 from app.engine.theft import THIRD_PARTY_FACTS
 from app.llm.gemini import LlmUnavailable, Purpose
 from app.llm.reading import MessageReading, read_message
-from app.llm.writing import answer_question, write_to_caller
+from app.llm.writing import RECEIVED, answer_question, write_to_caller
 from app.rules.library import readable_by
 
 log = logging.getLogger(__name__)
@@ -115,6 +115,15 @@ class FrontDesk:
                 return await self._case_for(event, reading)
         await self._answer(event, reading)
         return None
+
+    async def acknowledge(self, case: CaseFile, message_id: str) -> None:
+        """Tell whoever opened a case that we are on it. Results can take an hour, and silence is frightening."""
+        first = case.state.reporters[0]
+        if case.status != "OPEN" or message_id != first.message_id:
+            return
+        message = await db.row("SELECT reply FROM messages WHERE run_pk = %s AND id = %s", self.run.pk, message_id)
+        if not message["reply"]:
+            await reply(self.run, message_id, RECEIVED.get(first.language, RECEIVED["ENGLISH"]), case.pk)
 
     # Cases ------------------------------------------------------------------------------------------
 
