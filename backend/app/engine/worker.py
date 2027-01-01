@@ -36,6 +36,7 @@ class RunWorker:
         self._tasks: set[asyncio.Task] = set()
         self._busy: set[int] = set()  # numbers of the events being handled
         self._loops: list[asyncio.Task] = []
+        self._reading = asyncio.Lock()  # a new rule is read by one task at a time, so it is paid for once
 
     async def start(self) -> None:
         self.run = await Run.load(self.pk, self.city)
@@ -184,14 +185,18 @@ class RunWorker:
     async def _on_rule_change(self, event: dict) -> None:
         await apply_rule_change(self.pk, event)
         self.run.forget_rules()  # from here on the old rule isn't used, even before the new one is read
-        await read_changes(self.pk, self.run.run_id, self.city)
-        self.run.forget_rules()
+        await self._read_rules()
         for freeze_id in event["freezes_under_review"]:
             await self._freeze_changed(
                 freeze_id, "UNDER_REVIEW", f"{event['bank']} replaced {event['withdrawn']} by {event['document']['id']}"
             )
         for case in self.cases.values():
             self._spawn(self._look(case))
+
+    async def _read_rules(self) -> None:
+        async with self._reading:
+            if await read_changes(self.pk, self.run.run_id, self.city):
+                self.run.forget_rules()
 
     async def _freeze_changed(self, freeze_id: str, status: str, title: str) -> None:
         freeze = await db.row(
@@ -304,8 +309,8 @@ class RunWorker:
             if not self.run.started:
                 continue
             try:
-                if await read_changes(self.pk, self.run.run_id, self.city):
-                    self.run.forget_rules()
+                if not self._reading.locked():
+                    await self._read_rules()
                 review = await self._cases_to_review()
             except Exception:
                 log.exception("The minute's check failed; it is tried again in a minute")
