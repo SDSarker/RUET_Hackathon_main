@@ -16,20 +16,20 @@ from tests.builders import NOW, account, payment
 class FakeCase:
     """A release case without a database: it only collects what was done."""
 
-    def __init__(self, holder, proofs=(), owner=True, minutes_left=30):
+    def __init__(self, holder, proofs=(), owner=True, minutes_left=30, unread=()):
         accounts = [holder.id] if owner else []
         reporter = Reporter(message_id="M", customer_id="C", name="N", bank="NEON", accounts=accounts, owner=True,
                             language="English", summary="")  # fmt: skip
         self.state = CaseState(reporters=[reporter], claimed_accounts=[holder.id])
         self.done, self.unsure, self.outcome, self.banks, self.pk = [], [], None, set(), 1
         self.caller = reporter
-        self.statement_given = True
+        self.statement_given, self.message, self.asked = True, None, []
 
         async def find(account_id, max_age=1):
             return holder if account_id == holder.id else None
 
         async def rule(_):
-            return BankRule(bank="NEON", release_proofs=list(proofs), release_cite="DOC")
+            return BankRule(bank="NEON", release_proofs=list(proofs), release_cite="DOC", unread=list(unread))
 
         self.run = SimpleNamespace(pk=1, connected={"NEON"}, now=lambda: NOW, minutes_left=lambda: minutes_left,
                                    account=find, rule=rule)  # fmt: skip
@@ -49,13 +49,16 @@ class FakeCase:
     async def act(self, request, *_, **__):
         self.done.append(request)
 
-    async def close(self, outcome, *_):
-        self.outcome = outcome
+    async def close(self, outcome, message, *_):
+        self.outcome, self.message = outcome, message
+
+    async def ask(self, info, *_):
+        self.asked.append(info)
 
     async def _nothing(self, *_, **__):
         pass
 
-    settle_unclear = tell = tell_once = ask = _nothing
+    settle_unclear = tell = tell_once = _nothing
 
 
 FREEZE = {"freeze_id": "FZ-1", "amount": 8_000, "status": "ACTIVE", "basis": "DOC", "account_id": "NB-1000"}
@@ -67,7 +70,17 @@ def salaried(**changes):
 
 
 @pytest.fixture
-def checked(monkeypatch):
+def no_requests(monkeypatch):
+    """The freeze is from an earlier shift: no request of ours made it."""
+
+    async def none(*_):
+        return None
+
+    monkeypatch.setattr(release.db, "row", none)
+
+
+@pytest.fixture
+def checked(monkeypatch, no_requests):
     """The language model finds that the statement fits."""
 
     async def fits(*_):
@@ -113,15 +126,62 @@ async def test_a_code_proves_nothing_after_a_new_sim(checked):
     assert case.done == []  # no code is sent either
 
 
-def test_a_statement_about_another_payment_proves_nothing():
+async def frozen_payment(case, holder, amount=8_000):
+    found = await _frozen_payment(case, holder, FREEZE | {"amount": amount})
+    return found and found.ref
+
+
+async def test_a_freeze_is_tied_to_one_payment_or_to_none(no_requests):
     two = account(payments=[payment("TX-1", 8_000, "NB-7"), payment("TX-2", 8_000, "NB-8", minutes_ago=5)])
     case = FakeCase(two)
-    assert _frozen_payment(case, two, FREEZE) is None
+    case.state.claimed_refs = ["TX-1"]  # the caller's word can't choose between two that fit equally well
+    assert await frozen_payment(case, two) is None
+    assert await frozen_payment(case, account(payments=[payment("TX-3", 500, "NB-7")])) is None
+
+
+async def test_an_old_payment_of_the_same_size_is_not_taken_for_a_partly_frozen_one(no_requests):
+    old = payment("TX-1", 8_000, "NB-7", minutes_ago=60 * 24 * 30)
+    holder = account(payments=[old, payment("TX-2", 20_000, "NB-8")])
+    case = FakeCase(holder)
     case.state.claimed_refs = ["TX-1"]
-    assert _frozen_payment(case, two, FREEZE).ref == "TX-1"
-    small = account(payments=[payment("TX-3", 500, "NB-7")])
-    case.state.claimed_refs = ["TX-3"]
-    assert _frozen_payment(case, small, FREEZE) is None
+    assert await frozen_payment(case, holder) == "TX-2"
+
+
+async def test_our_own_freeze_knows_its_payment(monkeypatch):
+    async def ours(*_):
+        return {"evidence": ["TX-2", "NB-1000"]}
+
+    monkeypatch.setattr(release.db, "row", ours)
+    holder = account(payments=[payment("TX-1", 8_000, "NB-7"), payment("TX-2", 20_000, "NB-8")])
+    case = FakeCase(holder)
+    case.state.claimed_refs = ["TX-1"]
+    assert await frozen_payment(case, holder) == "TX-2"
+
+
+async def test_two_freezes_need_an_answer_that_fits_one(checked):
+    holder = salaried()
+    holder.freezes = [FREEZE, FREEZE | {"freeze_id": "FZ-2"}]
+    case = FakeCase(holder)
+    await release.advance(case)
+    assert (case.done, case.outcome) == ([], "RELEASE_REFUSED")
+
+
+async def test_a_stranger_hears_the_same_whether_the_account_is_frozen_or_not(checked):
+    heard = []
+    for freezes in ([FREEZE], []):
+        holder = salaried(sim_changed=NOW)
+        holder.freezes = freezes
+        case = FakeCase(holder, owner=False)
+        await release.advance(case)
+        heard.append((case.outcome, case.message, case.asked))
+    assert heard[0] == heard[1]
+    assert "frozen" not in heard[0][1]
+
+
+async def test_an_unread_rule_holds_back_a_release(checked):
+    case = FakeCase(salaried(), unread=["NEW-DOC"])
+    await release.advance(case)
+    assert (case.done, case.outcome) == ([], None)
 
 
 def test_a_police_report_must_name_the_payments_that_add_up_to_its_amount():

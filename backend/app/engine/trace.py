@@ -49,6 +49,11 @@ class Trace:
         return sum(f.stolen for f in self.flows if f.ref in self.thefts)
 
     @property
+    def returned(self) -> int:
+        """What came back to the victim."""
+        return sum(f.stolen for f in self.flows if f.to_account in self.victims and f.ref not in self.thefts)
+
+    @property
     def cashed(self) -> int:
         return sum(f.stolen for f in self.flows if f.to_account == CASH)
 
@@ -65,6 +70,20 @@ class Trace:
         holding.left += flow.stolen
         holding.refs.append(flow.ref)
         holding.first_at = min(filter(None, (holding.first_at, flow.at)))
+
+
+def origins(flows: list[tuple[str, str, str]], victims: set[str]) -> dict[str, set[str]]:
+    """For each account, the stolen payments whose money reached it. Flows are (ref, from, to)."""
+    found: dict[str, set[str]] = {}
+    changed = True
+    while changed:
+        changed = False
+        for ref, sender, receiver in flows:
+            carried = {ref} if sender in victims else found.get(sender, set())
+            if not carried <= found.setdefault(receiver, set()):
+                found[receiver] |= carried
+                changed = True
+    return found
 
 
 def outgoing_flows(account: Account, arrivals: list[Flow], frozen: int = 0) -> list[Flow]:

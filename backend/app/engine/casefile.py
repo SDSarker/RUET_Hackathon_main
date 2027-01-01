@@ -59,7 +59,8 @@ class CaseState(BaseModel):
     need_police: list[str] = Field(default_factory=list)  # banks that refused without a police report
     flip_channel: list[str] = Field(default_factory=list)  # banks whose channel answer was not as documented
     notes: list[str] = Field(default_factory=list)  # one-time decisions already written to the story
-    freeze_id: str | None = None  # release cases: the freeze in question
+    freeze_id: str | None = None  # release cases: the freeze in question, chosen once
+    release_account: str | None = None  # release cases: the account that the caller must prove to own
     code: str | None = None
 
 
@@ -75,6 +76,7 @@ class CaseFile:
         self.banks: set[str] = set(record["banks"])
         self.unsure: list[str] = list(record["unsure"])
         self.lock = asyncio.Lock()
+        self.origins: dict[str, set[str]] = {}  # account -> the stolen payments whose money reached it
 
     # Saving -----------------------------------------------------------------------------------------
 
@@ -106,23 +108,19 @@ class CaseFile:
         return case
 
     async def attach(self, message_id: str) -> None:
-        """Link a message, and what was recorded for it before the case existed."""
-        for table, column in (("messages", "id"), ("steps", "message_id"), ("llm_calls", "message_id")):
-            await db.run(
-                f"UPDATE {table} SET case_pk = %s WHERE run_pk = %s AND {column} = %s",
-                self.pk,
-                self.run.pk,
-                message_id,
-            )
+        """Link a message, and what was recorded for it before the case existed. Saved in one piece with the state."""
+        links = (("messages", "id"), ("steps", "message_id"), ("llm_calls", "message_id"))
+        query = "UPDATE {} SET case_pk = %s WHERE run_pk = %s AND {} = %s"
+        await self.save(*((query.format(t, c), self.pk, self.run.pk, message_id) for t, c in links))
 
-    async def save(self) -> None:
-        await db.run(
-            "UPDATE cases SET state = %s, banks = %s, unsure = %s WHERE id = %s",
-            db.json(self.state.model_dump(mode="json")),
-            sorted(self.banks),
-            self.unsure,
-            self.pk,
-        )
+    async def save(self, *also: tuple) -> None:
+        """Save the state, together with other statements (query, values...) or not at all."""
+        state = db.json(self.state.model_dump(mode="json"))
+        mine = "UPDATE cases SET state = %s, banks = %s, unsure = %s WHERE id = %s"
+        async with db.transaction() as connection:
+            await connection.execute(mine, (state, sorted(self.banks), self.unsure, self.pk))
+            for query, *values in also:
+                await connection.execute(query, values)
 
     # The story --------------------------------------------------------------------------------------
 
@@ -170,7 +168,9 @@ class CaseFile:
     async def ask(self, info: str, why: str) -> None:
         """Ask the caller once. Asking again would only repeat the answer."""
         for action in await self.actions("ASK_CALLER"):
-            if action["request"]["info"] == info and action["status"] != "FAILED":
+            # An answer from a relative doesn't count any more once the owner writes.
+            asked = action["request"]["info"] == info and action["request"]["message_id"] == self.caller.message_id
+            if asked and action["status"] != "FAILED":
                 return
         request = {"type": "ASK_CALLER", "info": info, "message_id": self.caller.message_id}
         await self.act(request, f"Ask the caller for {info.replace('_', ' ').lower()}", why)
@@ -317,14 +317,15 @@ class CaseFile:
     async def finish(self, action: dict, result: dict) -> bool:
         """Use a result once. False if that happened before. The caller holds the case's lock.
 
-        The action counts as done only after its effect is stored. If we stop in between, the result is
-        read from the city again, and storing the same effect twice changes nothing.
+        The action counts as done only after its effect is stored, in one piece with what we learned from
+        it. If we stop before that, the result is read from the city again and used again.
         """
         known = await db.row("SELECT status FROM actions WHERE key = %s", action["key"])
         if known["status"] == "DONE":
             return False
         await self._use_result(action["request"], result, action["ready_at"] or self.run.now())
-        await db.run("UPDATE actions SET status = 'DONE', result = %s WHERE key = %s", db.json(result), action["key"])
+        done = "UPDATE actions SET status = 'DONE', result = %s WHERE key = %s"
+        await self.save((done, db.json(result), action["key"]))
         return True
 
     async def _use_result(self, request: dict, result: dict, since: datetime) -> None:
@@ -365,30 +366,50 @@ class CaseFile:
             )
             await self.tell("RESULT", "The freeze was lifted", bank=bank)
             return
+        # "Accepted" is not "active", and the freeze may have ended or come under review since. The bank knows.
+        now = await self.run.city.freeze(self.run.run_id, result["freeze_id"])
         expires = None
-        if result.get("kind") == "TEMPORARY":
+        if now["kind"] == "TEMPORARY":
             terms = (await self.run.rule(bank)).temporary
             expires = since + timedelta(minutes=terms.minutes if terms and terms.minutes else 30)
         await db.run(
             """INSERT INTO freezes (run_pk, freeze_id, case_pk, account_id, bank, amount, kind, status, basis, at, expires_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (run_pk, freeze_id) DO UPDATE SET
-                 kind = EXCLUDED.kind, status = 'ACTIVE', basis = EXCLUDED.basis, expires_at = EXCLUDED.expires_at""",
+                 kind = EXCLUDED.kind, status = EXCLUDED.status, basis = EXCLUDED.basis, expires_at = EXCLUDED.expires_at""",
             self.run.pk,
             result["freeze_id"],
             self.pk,
             account,
             bank,
             request.get("amount") or known["amount"],
-            result.get("kind", "PERMANENT"),
-            request["basis"],
+            now["kind"],
+            now["status"],
+            now["basis"],
             since,
             expires,
         )
         amount = request.get("amount") or known["amount"]
         ends = f", until {expires.astimezone(DHAKA):%H:%M} unless confirmed" if expires else ""
-        title = f"Frozen: {amount:,} Tk in {account} ({result.get('kind', 'PERMANENT').lower()}{ends})"
+        state = "" if now["status"] == "ACTIVE" else f", {now['status'].replace('_', ' ').lower()}"
+        title = f"Frozen: {amount:,} Tk in {account} ({now['kind'].lower()}{ends}{state})"
         await self.tell("RESULT", title, evidence=[result["freeze_id"]], bank=bank)
+
+    async def refresh_freezes(self) -> None:
+        """Compare the freezes that count with the city's own state. Events can come late or out of order."""
+        for held in await self.freezes():
+            if held["status"] in HOLDING:
+                await self.refresh_freeze(held)
+
+    async def refresh_freeze(self, held: dict) -> str:
+        now = await self.run.city.freeze(self.run.run_id, held["freeze_id"])
+        if (now["status"], now["kind"], now["basis"]) != (held["status"], held["kind"], held["basis"]):
+            await db.run(
+                "UPDATE freezes SET status = %s, kind = %s, basis = %s WHERE run_pk = %s AND freeze_id = %s",
+                now["status"], now["kind"], now["basis"], self.run.pk, held["freeze_id"],
+            )  # fmt: skip
+            self.run.forget(held["account_id"])
+        return now["status"]
 
     def _learn_from(self, bank: str | None, reason: str) -> None:
         """The API's answer wins over what we read in a document."""

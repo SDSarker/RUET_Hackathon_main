@@ -8,6 +8,8 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
   const { id } = useParams();
   const { data, error, reload } = useLive<CaseDetail>(`${base}/cases/${id}`, 4);
   if (!data) return <Loading error={error} />;
+  const victims = new Set(data.accounts.filter((a) => a.role === "VICTIM").map((a) => a.account_id));
+  const returned = data.flows.filter((f) => victims.has(f.to_account)).reduce((sum, f) => sum + f.stolen, 0);
   const lost = data.flows.filter((f) => f.to_account === "CASH").reduce((sum, f) => sum + f.stolen, 0);
   return (
     <>
@@ -21,6 +23,7 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
         {data.kind === "THEFT" && <>
           <div><dt>Stolen</dt><dd>{taka(data.stolen)}</dd></div>
           <div><dt>Frozen</dt><dd>{taka(data.frozen)}</dd></div>
+          {returned > 0 && <div><dt>Came back</dt><dd>{taka(returned)}</dd></div>}
           <div><dt>Taken out as cash</dt><dd>{taka(lost)}</dd></div>
         </>}
         <div><dt>LLM cost</dt><dd>{usd(data.cost_usd)}</dd></div>

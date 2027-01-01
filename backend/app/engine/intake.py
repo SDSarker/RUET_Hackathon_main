@@ -42,17 +42,17 @@ async def read(run: Run, event: dict) -> MessageReading:
         db.json(event),
         event["at"],
     )
-    pdfs = await asyncio.gather(*(run.city.download(run.run_id, f["url"]) for f in event["attachments"]))
-    try:
-        reading = await read_message(
-            Purpose("read message", run.pk, event["id"]), event["text"], event["customer"], event["bank"], list(pdfs)
-        )
-        unsure = ""
-    except LlmUnavailable:
-        reading, unsure = (
-            _plain_reading(event),
-            "The language model was not available, so simple rules read this message",
-        )
+    pdfs, unsure = await download_all(run, event["attachments"])
+    purpose = Purpose("read message", run.pk, event["id"])
+    reading = None
+    for files in [pdfs, []] if pdfs else [[]]:  # a file that can't be read must not hide the text
+        try:
+            reading = await read_message(purpose, event["text"], event["customer"], event["bank"], files)
+            break
+        except LlmUnavailable:
+            unsure = "An attached file could not be read, so only the text was used"
+    if reading is None:
+        reading, unsure = _plain_reading(event), "The language model was not available, so simple rules read this message"
     for ref in [event["transfer_ref"], *_TRANSFER.findall(event["text"])]:
         if ref and ref.upper() not in reading.transfer_ids:
             reading.transfer_ids.insert(0, ref.upper())
@@ -75,6 +75,19 @@ async def read(run: Run, event: dict) -> MessageReading:
         detail={"transfers": reading.transfer_ids, "amount": reading.amount, "how": reading.how},
     )
     return reading
+
+
+async def download_all(run: Run, attachments: list[dict]) -> tuple[list[bytes], str]:
+    """The files that could be fetched, and a note when one could not."""
+    found, missing = [], []
+    for file in attachments:
+        try:
+            found.append(await run.city.download(run.run_id, file["url"]))
+        except CityError as error:
+            if error.status >= 500:
+                raise
+            missing.append(file["id"])
+    return found, f"{', '.join(missing)} could not be fetched" if missing else ""
 
 
 def _plain_reading(event: dict) -> MessageReading:
@@ -141,9 +154,10 @@ class FrontDesk:
             how="QUARREL" if reading.kind == "PURCHASE_QUARREL" else reading.how,
         )
         release = reading.kind == "RELEASE_REQUEST"
-        same = None if release else self._same_theft(reporter, reading)
+        verified = {} if release else await self._verified_payments(reporter, reading.transfer_ids)
+        same = None if release else self._same_theft(reporter, reading, verified)
         if same and same.status == "OPEN":
-            await self._join(same, reporter, reading)
+            await self._join(same, reporter, reading, verified)
             return same
         state = CaseState(
             reporters=[reporter],
@@ -153,28 +167,44 @@ class FrontDesk:
             claimed_accounts=[a.upper() for a in reading.account_ids],
         )
         what = "Release request" if release else "Reported theft"
-        title = f"{what}: {customer['name']}" + (f", {taka(reading.amount)}" if reading.amount else "")
+        title = _title(what, reporter, reading)
         case = await CaseFile.open(self.run, "RELEASE" if release else "THEFT", title, state)
         self.cases[case.pk] = case
         if same:
             await self._close_duplicate(case, same)
         return case
 
-    def _same_theft(self, reporter: Reporter, reading: MessageReading) -> CaseFile | None:
-        """A case about the same loss: the same payment, or the same victim and a fitting amount."""
-        refs = set(reading.transfer_ids)
+    async def _verified_payments(self, reporter: Reporter, refs: list[str]) -> dict[str, str]:
+        """The named payments that exist, with the account they left. An owner can only name their own."""
+        found = {}
+        for ref in refs:
+            try:
+                transfer = await self.run.city.transfer(self.run.run_id, ref)
+            except CityError as error:
+                if error.code != "TRANSFER_NOT_FOUND":
+                    raise
+                continue
+            if not reporter.owner or transfer["from_account"] in reporter.accounts:
+                found[ref] = transfer["from_account"]
+        return found
+
+    def _same_theft(self, reporter: Reporter, reading: MessageReading, verified: dict[str, str]) -> CaseFile | None:
+        """A case about the same loss: the same payment in the records, or the same victim and a fitting amount."""
+        refs = set(verified)
         for case in self.cases.values():
             if case.kind != "THEFT":
                 continue
             state = case.state
-            if refs & set(state.claimed_refs):
+            owner = next((r for r in state.reporters if r.owner), None)
+            if reporter.owner and owner and owner.customer_id != reporter.customer_id:
+                continue  # two customers who each speak for themselves are two victims, whatever they name
+            shared = refs & set(state.claimed_refs)
+            if any(not owner or verified[ref] in owner.accounts for ref in shared):
                 return case
             amounts = (reading.amount, state.claimed_amount)
             fits = not all(amounts) or abs(amounts[0] - amounts[1]) <= 0.1 * max(amounts)
             new_payment = bool(refs and state.claimed_refs)
-            if reporter.owner and any(r.owner and r.customer_id != reporter.customer_id for r in state.reporters):
-                continue  # two customers who each speak for themselves are two victims, whatever their names
-            own = reporter.owner and any(r.owner and r.customer_id == reporter.customer_id for r in state.reporters)
+            own = reporter.owner and owner is not None
             names_victim = same_person(reading.owner_name if not reporter.owner else reporter.name, state.owner_name)
             if names_victim and not own and not all(amounts):
                 # Nobody gave an amount to compare, so a name alone must carry it: only the same full name does.
@@ -184,7 +214,8 @@ class FrontDesk:
                 return case
         return None
 
-    async def _join(self, case: CaseFile, reporter: Reporter, reading: MessageReading) -> None:
+    async def _join(self, case: CaseFile, reporter: Reporter, reading: MessageReading, verified: dict[str, str]) -> None:
+        """Only payments from the records join the case. What else a second caller claims stays in their message."""
         async with case.lock:
             try:
                 await self.run.city.add_message(self.run.run_id, case.case_id, reporter.message_id)
@@ -194,7 +225,16 @@ class FrontDesk:
             state = case.state
             if reporter.message_id not in {r.message_id for r in state.reporters}:
                 state.reporters.append(reporter)
-            state.claimed_refs += [r for r in reading.transfer_ids if r not in state.claimed_refs]
+            owner = next((r for r in state.reporters if r.owner), None)
+            state.claimed_refs += [
+                ref for ref, left in verified.items()
+                if ref not in state.claimed_refs and (not owner or left in owner.accounts)
+            ]  # fmt: skip
+            if owner is reporter:  # the victim speaks now, and knows better than a relative
+                state.owner_name = reporter.name
+                state.claimed_amount = reading.amount or state.claimed_amount
+                case.banks.add(reporter.bank)
+                await db.run("UPDATE cases SET title = %s WHERE id = %s", _title("Reported theft", reporter, reading), case.pk)
             state.claimed_amount = state.claimed_amount or reading.amount
             await case.attach(reporter.message_id)
             await case.tell(
@@ -280,6 +320,10 @@ class FrontDesk:
         purpose = Purpose("write to caller", self.run.pk, message_id, case_pk)
         fallback = " ".join(facts).replace("their", "your").replace("they", "you")
         await reply(self.run, message_id, await write_to_caller(purpose, language, facts, fallback), case_pk)
+
+
+def _title(what: str, reporter: Reporter, reading: MessageReading) -> str:
+    return f"{what}: {reporter.name}" + (f", {taka(reading.amount)}" if reading.amount else "")
 
 
 def same_person(first: str | None, second: str | None) -> bool:

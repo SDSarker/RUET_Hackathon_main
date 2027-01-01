@@ -36,8 +36,18 @@ Gemini reads each document once and fills in a form: proofs, limits, approvals, 
 
 If a bank's answer differs from its document, the answer wins, and the next request includes what the bank asked for.
 
+## Police reports
+
+A report counts only when it names payments that we had already found in the records, its amount is the sum of exactly those, and its victim is the customer. It supports only freezes of money that came from those payments. Each file is judged on its own.
+
+## Counting the result
+
+Original loss = returned + frozen + what was taken out or not found in time. The case shows each part. It is `RECOVERED` only when less than 300 Tk is missing.
+
 ## Releasing money
 
 A release needs proof that the caller owns the account, a statement about the very payment that was frozen, records that support it, such as earlier payments from the same employer, and every proof that the bank's own rule lists. If anything is missing, or the statement could not be checked, the money stays frozen. A code sent to a phone proves nothing when the SIM changed within 72 hours (City Notice 2), so then only a login as the owner counts.
+
+First we check who is asking. Somebody who can't prove that the account is theirs gets the same answer whether it is frozen or not. Then we look for the payment that the freeze holds. For our own freezes we know it. A freeze from an earlier shift must fit one recent payment: if two fit equally well, the money stays frozen.
 
 A release clears the account in that one case. If money from another victim reaches the same account, it is judged anew.
