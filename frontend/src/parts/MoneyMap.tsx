@@ -1,5 +1,5 @@
 import { BANKS, taka, type CaseDetail } from "../api";
-import { placeAccounts } from "./mapLayout";
+import { joinTransfers, placeAccounts } from "./mapLayout";
 
 const BOX = { width: 168, height: 62 };
 const GAP = { x: 110, y: 22 };
@@ -11,7 +11,7 @@ export function MoneyMap({ data }: { data: CaseDetail }) {
   const flows = data.flows.filter((f) => f.stolen > 0);
   if (!flows.length) return null;
   // Cash leaves the banks at each account on its own, so every account gets its own box for it.
-  const edges = flows.map((f) => ({ ...f, target: f.to_account === "CASH" ? `cash of ${f.from_key}` : f.to_key }));
+  const edges = joinTransfers(flows.map((f) => ({ ...f, target: f.to_account === "CASH" ? `cash of ${f.from_key}` : f.to_key })));
   const victims = new Set(data.accounts.filter((a) => a.role === "VICTIM").map((a) => a.key));
   const places = placeAccounts(edges.map((e) => ({ from: e.from_key, to: e.target })), victims);
   const nodes = new Map<string, Node>();
@@ -40,10 +40,10 @@ export function MoneyMap({ data }: { data: CaseDetail }) {
           const mid = (x1 + x2) / 2, low = Math.max(y1, y2) + 44;
           const line = returns ? `M${x1},${y1} C${x1},${low} ${x2},${low} ${x2},${y2}` : `M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2},${y2}`;
           return (
-            <g key={e.ref}>
+            <g key={`${e.from_key} ${e.target}`}>
               <path className={e.to_account === "CASH" ? "flow cash" : "flow"} strokeWidth={2 + (e.stolen / most) * 10}
-                d={line}><title>{`${e.ref}: ${taka(e.stolen)}`}</title></path>
-              <text className="flow-label" x={mid} y={returns ? low - 8 : (y1 + y2) / 2 + 4}>{e.stolen.toLocaleString("en-IN")}</text>
+                d={line}><title>{e.parts.map((p) => `${p.ref}: ${taka(p.stolen)}`).join("\n")}</title></path>
+              <text className="flow-label" x={mid} y={returns ? low - 8 : (y1 + y2) / 2 + 4}>{e.stolen.toLocaleString("en-IN")}{e.parts.length > 1 && ` in ${e.parts.length}`}</text>
             </g>
           );
         })}

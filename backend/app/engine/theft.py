@@ -30,6 +30,7 @@ WATCH_MINUTES = 30
 UNCLEAR_PATIENCE = 15  # city minutes to watch an unclear account before leaving it alone
 CLOSE_BEFORE_END = 2.5  # city minutes
 LIFT_BEFORE_END = 12  # city minutes: a bank needs time to lift a freeze before the case closes
+UNCLEAR_SIBLINGS = "Not clear whether other payments belong to the theft"
 MAX_SIBLINGS = 10  # more payments than this in one hour are trade, and fit any amount
 MAX_STEPS = 12  # accounts in a row on one trail
 
@@ -58,7 +59,7 @@ async def advance(case: CaseFile) -> None:
         settled = told and (told.status != "LATER" or _how(case) == "QUARREL")
         if settled or case.run.minutes_left() <= LIFT_BEFORE_END:
             lifting = await _lift_own_freezes(case, trace, "The report turned out not to be a theft")
-            if ending or not lifting:
+            if ending or (settled and not lifting):  # a story can still come until the end
                 await _reject(case, verdict, thefts)
         return
 
@@ -235,6 +236,7 @@ async def _siblings(case: CaseFile, known: list[tuple[str, Payment]]) -> list[tu
     """Thieves often empty an account in several payments. Find the ones the victim hasn't noticed."""
     claimed, total = case.state.claimed_amount, sum(p.amount for _, p in known)
     if claimed and total >= 0.95 * claimed:
+        case.unsure[:] = [u for u in case.unsure if not u.startswith(UNCLEAR_SIBLINGS)]
         return []
     refs = {p.ref for _, p in known}
     biggest = max(p.amount for _, p in known)
@@ -247,14 +249,26 @@ async def _siblings(case: CaseFile, known: list[tuple[str, Payment]]) -> list[tu
             alike = not p.incoming and p.other != CASH and p.amount >= 0.25 * biggest and not account.knows(p)
             if p.ref not in refs and near and alike:
                 found.append((victim, p))
-    extra = those_that_fit(found, claimed - total, {p.other for _, p in known}) if claimed else found
-    if extra is None:
-        refs = [p.ref for _, p in found]
-        why = f"{taka(claimed - total)} is still missing, and more than one choice of these payments could be it"
-        case.doubt(f"Not clear which other payments belong to the theft: {', '.join(refs)}. None was counted")
-        await case.tell_once("siblings", "DECISION", "Other payments could belong to this theft, so we ask", why, evidence=refs)
-        await case.ask("TRANSACTION_ID", "Only the caller can tell which of these payments were not theirs")
-        return []
+    receivers = {p.other for _, p in known}
+    if claimed:
+        extra = those_that_fit(found, claimed - total, 0.05 * claimed, receivers)
+        why, info = (
+            f"{taka(claimed - total)} is still missing, and these payments don't make it up in one certain way",
+            "TRANSACTION_ID",
+        )
+    else:
+        # No amount to compare with, so the receiver's own records must speak against them.
+        extra = [(v, p) for v, p in found if p.other in receivers or await _receiver_looks_bad(case, p)]
+        why, info = "The caller gave no total, and the records of the receivers show too little", "AMOUNT_AND_TIME"
+    open_ones = [p.ref for v, p in found if extra is None or (not claimed and (v, p) not in extra)]
+    case.unsure[:] = [u for u in case.unsure if not u.startswith(UNCLEAR_SIBLINGS)]  # the caller may have told us since
+    if open_ones:
+        case.doubt(f"{UNCLEAR_SIBLINGS}: {', '.join(open_ones)}. They were not counted")
+        await case.tell_once(
+            "siblings", "DECISION", "Other payments could belong to this theft, so we ask", why, evidence=open_ones
+        )
+        await case.ask(info, "Only the caller can tell which of these payments were not theirs")
+    extra = extra or []
     for victim, p in extra:
         await case.tell_once(
             f"found-{p.ref}",
@@ -269,20 +283,34 @@ async def _siblings(case: CaseFile, known: list[tuple[str, Payment]]) -> list[tu
     return extra
 
 
-def those_that_fit(found: list[tuple[str, Payment]], missing: int, receivers: set[str]) -> list[tuple[str, Payment]] | None:
-    """The payments that together make up the missing amount. None when several choices do, so that none is certain.
+async def _receiver_looks_bad(case: CaseFile, payment: Payment) -> bool:
+    """Whether the account that got this payment would be a suspect by its own records."""
+    account = await case.run.account(payment.other, max_age=3) if payment.other else None
+    arrived = account.payment(payment.ref) if account else None
+    if arrived is None:
+        return False
+    rule = await case.run.rule(account.bank)
+    known = account.knows(arrived)
+    return assess(account, [arrived], rule, case.run.now(), sender_known=known, phones_in_case={}).role == "SUSPECT"
 
-    What people say is rounded, so all of them together may be a little more. Otherwise exactly one choice
-    must fit, and payments to somebody who got stolen money already come first.
+
+def those_that_fit(
+    found: list[tuple[str, Payment]], missing: int, rounding: float, receivers: set[str]
+) -> list[tuple[str, Payment]] | None:
+    """The payments that together make up the missing amount. None when it isn't certain which ones do.
+
+    People round what they say, so `rounding` may be missing or too much, and never more: what is counted as
+    stolen must not pass what the caller lost. All together may be less, when the caller's total is not
+    complete in the records. Otherwise exactly one choice must fit, first among payments to somebody who
+    got stolen money already.
     """
-    found = [f for f in found if f[1].amount <= 1.25 * missing]
-    if sum(p.amount for _, p in found) <= 1.25 * missing:
+    if sum(p.amount for _, p in found) <= missing + rounding:
         return found
     for pool in ([f for f in found if f[1].other in receivers], found):
         if len(pool) > MAX_SIBLINGS:
             return None
         choices = [c for size in range(1, len(pool) + 1) for c in combinations(pool, size)
-                   if abs(sum(p.amount for _, p in c) - missing) <= 0.05 * missing]  # fmt: skip
+                   if abs(sum(p.amount for _, p in c) - missing) <= rounding]  # fmt: skip
         if choices:
             return list(choices[0]) if len(choices) == 1 else None
     return None
@@ -396,7 +424,7 @@ async def judge(case: CaseFile, trace: Trace, accounts: dict[str, Account]) -> d
             )
         if direct and any(p.memo for p in arrivals):
             judged.signals.append(Signal("PURPOSE_IN_MEMO", -1, "The payment has a memo, as an ordinary purchase would"))
-        correction = await _correction_for(account, judged)
+        correction = await _correction_for(case, account, judged)
         before = judged.score, judged.role
         if correction:
             weight = 5 if correction["account_id"] == account_id else 1  # one customer's story is no rule for all
@@ -418,9 +446,12 @@ def _how(case: CaseFile) -> str:
 
 
 async def _other_cases(case: CaseFile, account_id: str) -> int:
-    """How many other victims' money reached this account. A second case of the same victim is no new sign."""
+    """How many other victims' money reached this account. Two cases of one victim count once."""
     found = await db.row(
-        f"""SELECT count(*) AS n FROM case_accounts a JOIN cases c ON c.id = a.case_pk JOIN cases me ON me.id = %s
+        f"""SELECT count(DISTINCT coalesce(
+                (SELECT r->>'customer_id' FROM jsonb_array_elements(c.state->'reporters') r WHERE (r->>'owner')::boolean LIMIT 1),
+                (SELECT min(v.account_id) FROM case_accounts v WHERE v.case_pk = c.id AND v.role = 'VICTIM'), c.case_id)) AS n
+           FROM case_accounts a JOIN cases c ON c.id = a.case_pk JOIN cases me ON me.id = %s
            WHERE a.account_id = %s AND a.role = 'SUSPECT' AND c.run_pk = me.run_pk AND c.id <> me.id AND NOT {SAME_VICTIM}""",
         case.pk,
         account_id,
@@ -428,18 +459,20 @@ async def _other_cases(case: CaseFile, account_id: str) -> int:
     return found["n"]
 
 
-async def _correction_for(account: Account, judged: Assessment) -> dict | None:
+async def _correction_for(case: CaseFile, account: Account, judged: Assessment) -> dict | None:
     """An officer's correction about an account of the same type that showed the same signs.
 
-    One about this very account comes first, and then the newest.
+    One about this very account comes first, and then the newest. It is for later cases: the case in which
+    the officer wrote it keeps the decision that the officer saw.
     """
     ignore = {"REPORTED", "OTHER_VICTIMS", "STATEMENT", "OFFICER_CORRECTION"}
     signs = set(judged.names()) - ignore
     for correction in await db.rows(
         """SELECT k.*, c.case_id, r.run_id FROM corrections k JOIN cases c ON c.id = k.case_pk JOIN runs r ON r.id = c.run_pk
-           WHERE k.bank = %s AND k.account_type = %s ORDER BY k.account_id = %s DESC, k.at DESC""",
+           WHERE k.bank = %s AND k.account_type = %s AND k.case_pk <> %s ORDER BY k.account_id = %s DESC, k.at DESC""",
         account.bank,
         account.type,
+        case.pk,
         account.id,
     ):
         then = set(correction["signals"]) - ignore
@@ -450,13 +483,12 @@ async def _correction_for(account: Account, judged: Assessment) -> dict | None:
 
 async def _tell_correction(case: CaseFile, account: Account, correction: dict, before: tuple[int, str], judged: Assessment) -> None:
     """Say once that an officer's correction was used, where it came from, and what it changed."""
-    source = "this case" if correction["case_pk"] == case.pk else f"{correction['case_id']} in {correction['run_id']}"
     changed = "the decision stays the same" if before[1] == judged.role else f"{before[1].lower()} became {judged.role.lower()}"
     await case.tell_once(
         f"correction-{correction['id']}-{correction['at']}-{account.id}",
         "DECISION",
         f"Used an officer's correction for {account.id}",
-        f"Correction {correction['id']} from {source}: {correction['reason']}. "
+        f"Correction {correction['id']} from {correction['case_id']} in {correction['run_id']}: {correction['reason']}. "
         f"Score {before[0]} became {judged.score}, and {changed}",
         evidence=[account.id],
         bank=account.bank,

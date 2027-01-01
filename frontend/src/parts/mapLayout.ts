@@ -45,3 +45,15 @@ export function placeAccounts(legs: Leg[], victims: Set<string>): Map<string, Pl
   }
   return places;
 }
+
+type Transfer = { from_key: string; target: string; stolen: number };
+
+/** Transfers between the same two accounts share one line. It carries their sum, and keeps its parts. */
+export function joinTransfers<T extends Transfer>(transfers: T[]): (T & { parts: T[] })[] {
+  const lines = new Map<string, T & { parts: T[] }>();
+  for (const transfer of transfers) {
+    const way = `${transfer.from_key} ${transfer.target}`, line = lines.get(way);
+    if (line) { line.stolen += transfer.stolen; line.parts.push(transfer); } else lines.set(way, { ...transfer, parts: [transfer] });
+  }
+  return [...lines.values()];
+}

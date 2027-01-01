@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (city_url, run_id, fingerprint)
 );
--- False from the end of a run until every event before the end is stored and handled. It stays false when events
+-- False from the end of a run until every event before the end is stored and handled without an error. It stays false when events
 -- could not be read, and is tried again after a restart. Null: the run goes on, or its inbox can't be read any more.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS complete BOOLEAN;
 
@@ -36,9 +36,11 @@ CREATE INDEX IF NOT EXISTS events_unhandled ON events (run_pk, n) WHERE handled_
 CREATE TABLE IF NOT EXISTS unplaced_events (
     city_url    TEXT NOT NULL,
     payload     JSONB NOT NULL,
-    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (city_url, payload)
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- An index entry has a size limit and an event hasn't, so a repeat is recognised by its hash.
+ALTER TABLE unplaced_events DROP CONSTRAINT IF EXISTS unplaced_events_pkey;
+CREATE UNIQUE INDEX IF NOT EXISTS unplaced_events_once ON unplaced_events (city_url, md5(payload::text));
 
 CREATE TABLE IF NOT EXISTS banks_connected (
     run_pk BIGINT NOT NULL REFERENCES runs(id),

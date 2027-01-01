@@ -10,7 +10,9 @@ def test_phone_numbers_never_reach_the_logs():
     for text in ("call 01712345678 now", "call +8801712345678 now", "call 01712-345678 now", "০১৭১২৩৪৫৬৭৮"):
         assert "345678" not in mask_phones(text) and "৩৪৫৬৭৮" not in mask_phones(text)
     for text in ("call 017-12345678", "call 0171-2345678", "call 01712-34-56-78", "call 01712.345678", "call 0171.234.5678",
-                 "call +880 1712.345678", "call +880-1712-345678", "call (01712) 345678", "call 0 1712 345 678"):  # fmt: skip
+                 "call +880 1712.345678", "call +880-1712-345678", "call (01712) 345678", "call 0 1712 345 678",
+                 "call 01712\u2013345678", "call 017\u200b123\u200b45678", "call 01712 \u2014 345678",
+                 "call \uff10\uff11\uff17\uff11\uff12345678"):  # fmt: skip
         assert mask_phones(text) == "call [phone hidden]"
 
 

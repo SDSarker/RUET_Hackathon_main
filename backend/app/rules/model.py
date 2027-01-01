@@ -25,6 +25,13 @@ class FreezeTerms(BaseModel):
     confirm_proofs: list[Proof] = Field(default_factory=list, description="Proof needed to confirm a temporary freeze")
     confirm_police_report_above: int | None = Field(None, description="Confirming ABOVE this amount also needs a police report")
 
+    @field_validator("cite")
+    @classmethod
+    def named(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must name a document")
+        return value.strip()
+
     @field_validator("max_per_request", "minutes")
     @classmethod
     def positive(cls, value: int | None) -> int | None:

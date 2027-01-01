@@ -119,7 +119,7 @@ async def test_money_that_is_cut_into_parts_makes_their_receivers_suspect(judge,
     assert {judged[r].role for r in receivers} == {role}
 
 
-@pytest.mark.parametrize(("claimed", "found"), [(40_000, []), (62_000, ["TX-2"]), (None, ["TX-2"])])
+@pytest.mark.parametrize(("claimed", "found"), [(40_000, []), (62_000, ["TX-2"])])
 async def test_another_payment_joins_only_when_it_fits_the_missing_amount(claimed, found):
     lost = payment("TX-1", 37_000, "NB-1", incoming=False)
     doctor = payment("TX-2", 25_000, "DW-7", minutes_ago=20, incoming=False)
@@ -131,6 +131,9 @@ async def test_another_payment_joins_only_when_it_fits_the_missing_amount(claime
     ("amounts", "found"),
     [
         ([4_000], ["TX-2"]),
+        ([4_400], ["TX-2"]),  # people round: 10,400 for "10,000"
+        ([5_000], None),  # 11,000 would be more than was lost
+        ([2_500, 2_500], None),
         ([4_000, 4_000], None),  # either could be the missing one, and both together are more than was lost
         ([4_000, 2_500], ["TX-2"]),
         ([2_000, 2_000], ["TX-2", "TX-3"]),
@@ -143,6 +146,15 @@ async def test_payments_are_never_counted_together_beyond_the_loss(amounts, foun
     case = Case({"BC-1": account("BC-1", [lost, *others])}, claimed_amount=10_000)
     assert sorted(p.ref for _, p in await theft._siblings(case, [("BC-1", lost)])) == (found or [])
     assert (case.asked == ["TRANSACTION_ID"]) is (found is None) and bool(case.unsure) is (found is None)
+
+
+@pytest.mark.parametrize(("usual", "counted"), [(3_000, True), (400_000, False)])
+async def test_without_a_total_the_receivers_own_records_must_speak_against_a_payment(usual, counted):
+    lost, other = payment("TX-1", 40_000, "NB-1", incoming=False), payment("TX-2", 30_000, "DW-7", minutes_ago=20, incoming=False)
+    got = account("DW-7", [payment("TX-2", 30_000, "BC-1", minutes_ago=20)], monthly_in=usual)
+    case = Case({"BC-1": account("BC-1", [lost, other]), "DW-7": got})
+    assert bool(await theft._siblings(case, [("BC-1", lost)])) is counted
+    assert (case.asked == ["AMOUNT_AND_TIME"]) is not counted
 
 
 async def test_of_two_possible_payments_the_one_to_the_same_thief_counts():
