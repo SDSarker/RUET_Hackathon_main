@@ -18,6 +18,7 @@ from app.rules.library import apply_rule_change, read_changes
 
 log = logging.getLogger(__name__)
 TRIES = 4
+READ_LATER_UNTIL = 8  # city minutes before the end: until then an unreadable police report is tried again
 RECONCILE_EVERY = 60  # seconds between comparisons with the city's inbox
 
 
@@ -247,6 +248,8 @@ class RunWorker:
                 await case.save()
             return
         readings = await self._read_answer(case, info, result)
+        if info == "POLICE_REPORT" and None in readings.values() and self.run.minutes_left() > READ_LATER_UNTIL:
+            raise TooEarly("The language model is not available, and the report decides about a freeze")
         reading = next((r for r in readings.values() if r), AnswerReading(summary=result["text"]))
         async with case.lock:
             state = case.state
@@ -321,7 +324,7 @@ class RunWorker:
         try:
             for action, result in await case.overdue():
                 await self._use_result(case, action, result)
-        except (CityUnreachable, CityError) as error:
+        except (CityUnreachable, CityError, TooEarly) as error:
             log.warning("%s: late results could not be read: %s", case.case_id, error)
         async with case.lock:
             try:

@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from app import db
 from app.city.client import CityError, CityUnreachable
 from app.engine.records import bank_of
-from app.engine.run import Run
+from app.engine.run import DHAKA, Run
 
 log = logging.getLogger(__name__)
 OPEN_ACTIONS = ("SENDING", "UNKNOWN", "STARTED")
@@ -390,7 +390,7 @@ class CaseFile:
             expires,
         )
         amount = request.get("amount") or known["amount"]
-        ends = f", until {expires:%H:%M} unless confirmed" if expires else ""
+        ends = f", until {expires.astimezone(DHAKA):%H:%M} unless confirmed" if expires else ""
         state = "" if now["status"] == "ACTIVE" else f", {now['status'].replace('_', ' ').lower()}"
         title = f"Frozen: {amount:,} Tk in {account} ({now['kind'].lower()}{ends}{state})"
         await self.tell("RESULT", title, evidence=[result["freeze_id"]], bank=bank)

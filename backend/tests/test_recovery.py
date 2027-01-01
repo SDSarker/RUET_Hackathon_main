@@ -18,7 +18,7 @@ from app.engine.intake import FrontDesk
 from app.engine.run import Run
 from app.engine.theft import _lift_own_freezes, _respect_releases
 from app.engine.trace import Flow, Trace
-from app.engine.worker import Engine, RunWorker
+from app.engine.worker import Engine, RunWorker, TooEarly
 from app.llm.gemini import LlmUnavailable
 from app.llm.reading import MessageReading
 from app.portal import views
@@ -460,3 +460,23 @@ async def test_steps_of_another_bank_carry_no_name(case):
 
 async def test_no_documents_means_wait_and_not_no_rules(case):
     assert (await case.run.rule("BCB")).unread
+
+
+async def test_a_police_report_is_read_again_when_the_model_was_down(case, monkeypatch):
+    async def down(*_):
+        raise LlmUnavailable("no credit")
+
+    async def download(*_):
+        return b"pdf"
+
+    monkeypatch.setattr("app.engine.worker.read_answer", down)
+    case.run.city.download = download
+    worker = RunWorker(case.run.pk, case.run.city)
+    worker.run, worker.cases = case.run, {case.pk: case}
+    answer = {"status": "AVAILABLE", "text": "here", "evidence_id": "ST-1", "attachments": [{"id": "F-1", "url": "/f"}]}
+    with pytest.raises(TooEarly):
+        await worker._use_answer(case, "POLICE_REPORT", answer, "MSG-1")
+    case.run.ends_at = case.run.now() + timedelta(minutes=5)  # no time left to wait
+    await worker._use_answer(case, "POLICE_REPORT", answer, "MSG-1")
+    assert case.state.answers["POLICE_REPORT"].evidence_id == "ST-1"
+    assert case.state.police_files == {}
