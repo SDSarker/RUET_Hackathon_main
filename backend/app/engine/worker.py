@@ -474,8 +474,11 @@ class Engine:
                 return None
         if pk is None:
             fingerprint = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+            # The inbox belongs to the new run from here on, so nothing more can be read for the old ones.
             await db.run(
-                "UPDATE runs SET status = 'ENDED' WHERE city_url = %s AND run_id = %s", settings().city_url, event["run_id"]
+                "UPDATE runs SET status = 'ENDED', complete = nullif(complete, false) WHERE city_url = %s AND run_id = %s",
+                settings().city_url,
+                event["run_id"],
             )
             added = await db.row(
                 "INSERT INTO runs (city_url, run_id, fingerprint) VALUES (%s, %s, %s) RETURNING id",

@@ -728,6 +728,13 @@ async def test_a_late_event_of_an_earlier_run_does_not_enter_the_new_one(case, e
     assert (await numbers(old), await numbers(new)) == ([1, 2], [1, 3])
 
 
+async def test_an_ended_run_whose_id_is_used_again_reads_nothing_more(case, engine):
+    await engine.receive(event(1, "BANK_JOINED", bank="BCB", token="one"))
+    await db.run("UPDATE runs SET status = 'ENDED', complete = false")
+    await engine.receive(event(1, "BANK_JOINED", bank="BCB", token="two"))
+    assert (await db.row("SELECT complete FROM runs WHERE id = %s", case.run.pk))["complete"] is None
+
+
 async def test_rules_wait_until_every_document_of_the_bank_is_read(case):
     await db.run("INSERT INTO documents VALUES ('D', 'BCB', 'M', '2026-01-01', '2026-01-01', null, '', false, %s)", db.json(RULE))
     await db.run("INSERT INTO expected_documents VALUES ('D', 'BCB'), ('D-2', 'BCB'), ('D-3', 'NEON')")
