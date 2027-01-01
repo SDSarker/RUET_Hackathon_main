@@ -72,7 +72,9 @@ async def advance(case: CaseFile) -> None:
     busy |= await freezing.keep_frozen(case, {a: h.refs for a, h in trace.holdings.items()})
     waiting = [a for a in await case.actions("ASK_CALLER", "REQUEST_FREEZE", "CONFIRM_FREEZE", "ESCALATE")
                if a["status"] in OPEN_ACTIONS]  # fmt: skip
-    if ending or not (busy or waiting):
+    told = case.answer("HOW_IT_HAPPENED")
+    promised = bool(told) and told.status == "LATER"  # a quarrel that comes out after closing can't be undone
+    if ending or not (busy or waiting or promised):
         await _finish(case, trace, judged)
 
 
@@ -148,6 +150,12 @@ async def _claimed_payment(case: CaseFile, ref: str) -> tuple[str, Payment] | No
     payment = account.payment(ref) if account else None
     if payment is None:
         return None
+    named = (case.state.owner_name or "").lower().split()
+    real = (account.owner or "").lower().split()
+    if not owner and named and real and not set(named) & set(real):
+        why = "The caller names another owner than the bank does, so this may be a stranger with a transfer id"
+        await case.tell_once(f"owner-{ref}", "DECISION", f"{ref} does not belong to the person the caller named", why)
+        return None
     if not owner:
         case.doubt("The report came from somebody other than the account's owner")
     case.banks.add(bank_of(victim))
@@ -171,10 +179,11 @@ def payments_that_fit(account: Account, amount: int | None, since: datetime) -> 
 
 
 async def payments_of_other_cases(run_pk: int, case_pk: int, accounts: list[str]) -> set[str]:
-    """Payments out of these accounts that other cases already look into."""
+    """Payments out of these accounts that other cases already look into. A refused case holds on to none."""
     found = await db.rows(
         """SELECT f.ref FROM case_flows f JOIN cases c ON c.id = f.case_pk
-           WHERE c.run_pk = %s AND c.id <> %s AND f.from_account = ANY(%s)""",
+           WHERE c.run_pk = %s AND c.id <> %s AND f.from_account = ANY(%s)
+             AND c.outcome IS DISTINCT FROM 'REJECTED'""",
         run_pk,
         case_pk,
         accounts,
@@ -226,7 +235,8 @@ async def _siblings(case: CaseFile, known: list[tuple[str, Payment]]) -> list[tu
         for p in account.payments:
             near = first - timedelta(minutes=45) <= p.at <= last + timedelta(minutes=45)
             alike = not p.incoming and p.other != CASH and p.amount >= 0.25 * biggest and not account.knows(p)
-            if p.ref in refs or not near or not alike:
+            too_much = claimed and p.amount > 1.25 * (claimed - total)
+            if p.ref in refs or not near or not alike or too_much:
                 continue
             extra.append((victim, p))
             await case.tell_once(
@@ -320,6 +330,7 @@ async def judge(case: CaseFile, trace: Trace, accounts: dict[str, Account]) -> d
             phones.setdefault(account.phone, []).append(account.id)
     first_hop = trace.thefts
     how = _how(case)
+    own = {a for r in case.state.reporters if r.owner for a in r.accounts}
     result = {}
     for account_id, account in accounts.items():
         arrivals = [p for p in map(account.payment, trace.holdings[account_id].refs) if p]
@@ -335,6 +346,13 @@ async def judge(case: CaseFile, trace: Trace, accounts: dict[str, Account]) -> d
             phones_in_case=phones,
             other_cases=await _other_cases(case, account_id),
         )
+        if account_id in own:
+            judged.signals.append(Signal("OWN_ACCOUNT", -10, "The account belongs to the victim"))
+        spread = {f.to_account for f in trace.flows if f.from_account in {p.other for p in arrivals}
+                  and f.ref not in first_hop and f.to_account != CASH}  # fmt: skip
+        signs = set(judged.names())
+        if len(spread) >= 3 and "FIRST_CONTACT" in signs and not signs & {"STEADY_BUSINESS", "WORKING_AGENT"}:
+            judged.signals.append(Signal("SPLIT_UP", 2, f"The stolen money was split over {len(spread)} accounts"))
         direct = any(p.ref in first_hop for p in arrivals)
         if direct and how in ("UNAUTHORISED", "TRICKED") and case.answer("HOW_IT_HAPPENED"):
             judged.signals.append(
@@ -344,7 +362,8 @@ async def judge(case: CaseFile, trace: Trace, accounts: dict[str, Account]) -> d
             judged.signals.append(Signal("PURPOSE_IN_MEMO", -1, "The payment has a memo, as an ordinary purchase would"))
         correction = await _correction_for(account, judged)
         if correction:
-            points = -3 if correction["should_be"] == "INNOCENT" else 3
+            weight = 5 if correction["account_id"] == account_id else 1  # one customer's story is no rule for all
+            points = -weight if correction["should_be"] == "INNOCENT" else weight
             judged.signals.append(Signal(
                 "OFFICER_CORRECTION", points,
                 f"An officer corrected a similar decision (correction {correction['id']}): {correction['reason']}",
@@ -452,7 +471,8 @@ def not_a_theft(case: CaseFile, thefts: list, judged: dict[str, Assessment]) -> 
     """Why the report should be refused, or None."""
     if _how(case) == "QUARREL":
         return "The caller describes a quarrel over a purchase or a loan. That is not theft"
-    direct = [judged[p.other] for _, p in thefts if p.other in judged]
+    own = {a for r in case.state.reporters if r.owner for a in r.accounts}
+    direct = [judged[p.other] for _, p in thefts if p.other in judged and p.other not in own]
     if direct and all(j.role == "INNOCENT" for j in direct):
         reasons = "; ".join(s.why for j in direct for s in j.signals if s.points < 0)
         return f"The records speak against a theft: {reasons}"

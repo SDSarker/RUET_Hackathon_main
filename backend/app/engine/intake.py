@@ -197,8 +197,8 @@ class FrontDesk:
         """
         refs = set(verified)
         for case in self.cases.values():
-            if case.kind != "THEFT":
-                continue
+            if case.kind != "THEFT" or case.outcome == "REJECTED":
+                continue  # a refused case found nothing, so new words deserve a fresh look
             state = case.state
             owner = next((r for r in state.reporters if r.owner), None)
             if reporter.owner and owner and owner.customer_id != reporter.customer_id:

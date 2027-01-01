@@ -487,6 +487,9 @@ class Engine:
                 fingerprint,
             )
             pk = added["id"]
+            for run in runs:  # an old run must not act in a new run that has the same id
+                if old := self.workers.pop(run["id"], None):
+                    await old.stop()  # its reading of the inbox ends by itself, and may be what brought us here
         await self._save(pk, event)
         return pk
 

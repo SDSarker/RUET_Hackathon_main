@@ -9,6 +9,8 @@ from app.privacy import mask_phones
 def test_phone_numbers_never_reach_the_logs():
     for text in ("call 01712345678 now", "call +8801712345678 now", "call 01712-345678 now", "০১৭১২৩৪৫৬৭৮"):
         assert "345678" not in mask_phones(text) and "৩৪৫৬৭৮" not in mask_phones(text)
+    for text in ("call 017-12345678", "call 0171-2345678", "call 01712-34-56-78"):
+        assert mask_phones(text) == "call [phone hidden]"
 
 
 def test_ids_and_amounts_stay_readable_in_the_logs():
@@ -41,7 +43,7 @@ async def test_a_name_joins_reports_only_with_a_fitting_amount_or_as_the_full_na
                         language="English", summary="")  # fmt: skip
 
     state = CaseState(reporters=[reporter("Rahima Khatun", True)], owner_name="Rahima Khatun", claimed_amount=5_000)
-    case = SimpleNamespace(kind="THEFT", state=state)
+    case = SimpleNamespace(kind="THEFT", outcome=None, state=state)
     desk = FrontDesk(None, {1: case})
 
     async def same(name, amount):

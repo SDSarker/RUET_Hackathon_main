@@ -73,6 +73,7 @@ class CaseFile:
         self.case_id: str = record["case_id"]
         self.kind: str = record["kind"]
         self.status: str = record["status"]
+        self.outcome: str | None = record["outcome"]
         self.opened_at: datetime = record["opened_at"]
         self.state = CaseState.model_validate(record["state"])
         self.banks: set[str] = set(record["banks"])
@@ -453,7 +454,7 @@ class CaseFile:
                 return
             if error.code != "CASE_CLOSED":
                 raise
-        self.status = "CLOSED"
+        self.status, self.outcome = "CLOSED", outcome
         await db.run(
             """UPDATE cases SET status = 'CLOSED', outcome = %s, message_to_caller = %s, report_to_bank = %s,
                                 closed_at = %s WHERE id = %s""",
