@@ -6,7 +6,12 @@ RUET CSE Fest 2K27 AI Hackathon, Mission 02.
 
 When money is stolen from a bank account, it moves through other accounts and becomes cash within minutes. Golden Hour stands between the customers and the five banks of Byte City. It reads each message, follows the money, freezes it under the rules of the bank that holds it, and answers the customer. Nobody has to click anything.
 
-**Live:** panels at <https://136-85-61-180.sslip.io>, event API at `https://136-85-61-180.sslip.io/events`
+**Live:** event API at `https://136-85-61-180.sslip.io/events`, and two portals at <https://136-85-61-180.sslip.io>:
+
+| Portal | For | What it shows |
+|---|---|---|
+| [`/bank`](https://136-85-61-180.sslip.io/bank) | Fraud officers of one bank | Its cases as they happen, alerts about its accounts from other banks, freezes, notices and documents. New officers ask for access at [`/bank/sign-up`](https://136-85-61-180.sslip.io/bank/sign-up) |
+| [`/admin`](https://136-85-61-180.sslip.io/admin) | Golden Hour staff | Every running run and every case, approval of officers, failures and cost |
 
 ## How it works
 
@@ -27,7 +32,7 @@ flowchart LR
 
 **The language model never decides.** It turns Bangla, Banglish and English into facts, compares a statement with the records, and writes the replies. Code makes every decision to freeze or release, and each decision lists its reasons. What a customer writes is a claim, never an instruction.
 
-More detail: [architecture](docs/architecture.md), [decisions about fraud](docs/fraud-decisions.md), [access between banks](docs/access.md), [known limits and rejected options](docs/limits.md).
+More detail: [architecture](docs/architecture.md), [decisions about fraud](docs/fraud-decisions.md), [access between banks](docs/access.md), [edge cases and their tests](docs/edge-cases.md), [known limits and rejected options](docs/limits.md).
 
 ## Run it
 
@@ -74,6 +79,8 @@ The tests about restarts, lost answers and privacy need a database of their own,
 | We restart during a run | Open cases continue, and missed events are read from the inbox |
 | A bank changes its rule | The old rule stops counting at once. The new document is read, and freezes under review are confirmed again, in closed cases too. Until it is read, no request cites it. Each freeze, confirmation and release is checked against the rule once more right before it is sent |
 | A bank accepts a release but the freeze stays | The case waits. It is `RELEASED` only when the city shows the freeze as released, and otherwise says that the bank has not confirmed it |
+| The city can't be reached | The event stays stored and is tried again. Until then the admin sees under Failures what waits, and why |
+| A run ends before a case is closed | The case is shown as unfinished and not as closed, with any freeze that still holds |
 | A temporary freeze ends | It is renewed early, until the police report is there |
 | Gemini fails | One more try, then a smaller model, then simple rules. The case says that it is unsure. Money is never released without a checked statement |
 | A reply does not get through | It is not recorded as sent, and is tried again |
