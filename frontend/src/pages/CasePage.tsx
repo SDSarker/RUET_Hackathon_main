@@ -61,7 +61,7 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
           {data.accounts.some((a) => a.role !== "VICTIM") && (
             <section><h2>Accounts on the trail</h2>
               {data.accounts.filter((a) => a.role !== "VICTIM").map((a) => (
-                <AccountCard key={a.key} account={a} caseId={data.id} frozen={frozenIn(a.key)} caseOpen={data.status === "OPEN"}
+                <AccountCard key={a.key} account={a} caseId={data.id} frozen={frozenIn(a.key)}
                   openFirst={asked.get("challenge") === a.account_id} canCorrect={base === "/bank" && a.own} onSaved={reload} />
               ))}</section>
           )}
@@ -139,8 +139,8 @@ function StepRow({ step }: { step: Step }) {
   );
 }
 
-function AccountCard({ account: a, caseId, frozen, caseOpen, canCorrect, openFirst, onSaved }:
-  { account: CaseAccount; caseId: number; frozen: number; caseOpen: boolean; canCorrect: boolean; openFirst: boolean; onSaved: () => void }) {
+function AccountCard({ account: a, caseId, frozen, canCorrect, openFirst, onSaved }:
+  { account: CaseAccount; caseId: number; frozen: number; canCorrect: boolean; openFirst: boolean; onSaved: () => void }) {
   const [editing, setEditing] = useState(openFirst);
   return (
     <article className={`account ${frozen > 0 ? "frozen" : ""}`} id={a.key}>
@@ -151,7 +151,7 @@ function AccountCard({ account: a, caseId, frozen, caseOpen, canCorrect, openFir
         <button className={frozen > 0 && !a.corrected_to ? "" : "quiet"} onClick={() => setEditing(true)}>
           {a.corrected_to ? "Change the challenge" : frozen > 0 ? "Challenge this freeze" : "Challenge this decision"}</button>)}
       {canCorrect && editing && a.signals.length > 0 && (
-        <Challenge account={a} caseId={caseId} frozen={frozen} caseOpen={caseOpen} onCancel={() => setEditing(false)} onSaved={() => { setEditing(false); onSaved(); }} />)}
+        <Challenge account={a} caseId={caseId} frozen={frozen} onCancel={() => setEditing(false)} onSaved={() => { setEditing(false); onSaved(); }} />)}
     </article>
   );
 }

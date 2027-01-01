@@ -1,9 +1,13 @@
+import io
+import logging
 from types import SimpleNamespace
+
+import pytest
 
 from app.engine.casefile import CaseState, Reporter
 from app.engine.intake import FrontDesk, same_person
 from app.portal.views import mask_account, mask_text
-from app.privacy import mask_phones
+from app.privacy import MaskingFormatter, mask_phones
 
 
 def test_phone_numbers_never_reach_the_logs():
@@ -16,8 +20,41 @@ def test_phone_numbers_never_reach_the_logs():
         assert mask_phones(text) == "call [phone hidden]"
 
 
-def test_ids_and_amounts_stay_readable_in_the_logs():
-    assert mask_phones("TX-7043816 moved 85000 Tk to NB-4471") == "TX-7043816 moved 85000 Tk to NB-4471"
+@pytest.mark.parametrize("number", [
+    "017.12.345.678", "0.1712.345.678", "0\u200b1\u200b7\u200b12345678", "01\u200d712\ufeff345678", "\u202a01712345678\u202c",
+    "017\u206612345\u2069678",
+    "০১৭১২\u2013৩৪৫৬৭৮", "\u0660\u0661\u0667\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668",
+    "+8\u200b801712345678", "01712\u2009345\u2011678",
+])  # fmt: skip
+@pytest.mark.parametrize("label", ["phone-{}", "PHONE-{}", "from {}, now", "ফোন{}এ"])
+def test_a_number_is_hidden_however_it_is_written_and_the_rest_stays(number, label):
+    masked = mask_phones(label.format(number))
+    assert "[phone hidden]" in masked and not any(c.isdecimal() for c in masked)
+    assert masked[:3] == label.format(number)[:3] and (label != "from {}, now" or masked.endswith(", now"))
+
+
+def test_the_log_itself_hides_numbers_in_arguments_and_exceptions():
+    out = io.StringIO()
+    handler = logging.StreamHandler(out)
+    handler.setFormatter(MaskingFormatter("%(levelname)s %(message)s"))
+    log = logging.Logger("test")
+    log.addHandler(handler)
+    number = "-".join(("phone", "01712\u2013345")) + "678"  # in parts: a traceback shows the source line too
+    try:
+        raise ValueError(f"no account for {number}")
+    except ValueError:
+        log.exception("Event %s from %s failed", 7, "০১৭১২৩৪৫৬৭৮")
+    text = out.getvalue()
+    assert text.count("[phone hidden]") == 2 and "ValueError: no account for phone-" in text and "Event 7" in text
+    assert "345678" not in text and "৩৪৫৬৭৮" not in text
+
+
+@pytest.mark.parametrize("line", [
+    "TX-7043816 moved 85000 Tk to NB-4471", "TX-01712345678 is an id", "2027-01-01 15:04:28,742 INFO Read 5 missed events",
+    "1,01,71,234 Tk on 01-01-2027", "৳ ৮৫,০০০ \u2013 K-8 in R-79", "key 4f0171a2-1b2c-4d3e-8f90-0171234567ab", "0.0171 usd",
+])  # fmt: skip
+def test_ids_and_amounts_stay_readable_in_the_logs(line):
+    assert mask_phones(line) == line
 
 
 def test_a_bank_sees_only_its_own_account_numbers():

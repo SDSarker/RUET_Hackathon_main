@@ -24,11 +24,13 @@ The amounts are compared with **the account's own history**, not with fixed limi
 
 ## Following the money
 
-Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. Many small payments count too when together they move half of what arrived. The trail ends at honest shops, and at the victim when money comes back. It is calculated again at every look, so new transfers are followed at once. See [`trace.py`](../backend/app/engine/trace.py).
+Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. Many small payments count too when together they move half of what arrived. The trail ends at honest shops, and at the victim when money comes back. It is calculated again at every look, so new transfers are followed at once. A bank that isn't connected hides the receiver in its account records, so there we look up the transfer itself, which names it. See [`trace.py`](../backend/app/engine/trace.py).
 
 ## More than one stolen payment
 
-Thieves often empty an account in several payments. When the caller names one of them and the amount is not complete, we look for others: minutes apart, and to somebody who was never paid before. They count only if they make up the missing amount in one certain way, so what we count as stolen never passes what the caller lost by more than rounding (5 %). When the caller gave no total, the receiver's own records must already make that account a suspect. Otherwise we ask the caller, and count nothing more until they answer.
+Thieves often empty an account in several payments. When the caller names one of them and the amount is not complete, we look for others: minutes apart, and to somebody who was never paid before. One counts only with proof. Either the payments then make exactly the amount that the caller named, in one way only. Or the records tie it to the same thief: it went to the same account, or to an account that is a suspect by its own records and passed the money on to the same place. With such proof the sum still never passes what the caller said they lost. Everything else, such as an amount that is only near, stays a question to the caller. It is neither counted nor frozen, and the case says so. When the payments that the caller names are more than the amount they said, the records count, and the case explains it.
+
+What a caller promised to send later is waited for when it could change the decision. If it has not come when the case must close, or comes after that, the case says so.
 
 ## Corrections by officers
 
@@ -50,7 +52,7 @@ A report counts only when it names payments that we had already found in the rec
 
 ## Counting the result
 
-Original loss = returned + frozen + what was taken out or not found in time. The case shows each part. It is `RECOVERED` only when less than 300 Tk is missing.
+Original loss = returned + frozen + what we weren't sure enough to freeze + what was taken out or not frozen in time. The caller is told which of these happened. The case shows each part. It is `RECOVERED` only when less than 300 Tk is missing.
 
 ## Releasing money
 

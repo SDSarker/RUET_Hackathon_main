@@ -1,12 +1,16 @@
 """Who may be frozen when a story is strange. All people, accounts and payments are made up."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from app.city.client import CityError
 from app.engine import theft
 from app.engine.casefile import Answer, CaseState, Reporter
-from app.engine.trace import Trace, outgoing_flows, theft_flow
+from app.engine.run import Run
+from app.engine.signals import Assessment, Signal
+from app.engine.trace import Flow, Trace, outgoing_flows, theft_flow
 from app.rules.model import BankRule
 from tests.builders import NOW, account, payment
 
@@ -131,7 +135,8 @@ async def test_another_payment_joins_only_when_it_fits_the_missing_amount(claime
     ("amounts", "found"),
     [
         ([4_000], ["TX-2"]),
-        ([4_400], ["TX-2"]),  # people round: 10,400 for "10,000"
+        ([4_300], None),  # near the missing amount is a reason to ask, and no proof
+        ([3_900], None),
         ([5_000], None),  # 11,000 would be more than was lost
         ([2_500, 2_500], None),
         ([4_000, 4_000], None),  # either could be the missing one, and both together are more than was lost
@@ -148,13 +153,39 @@ async def test_payments_are_never_counted_together_beyond_the_loss(amounts, foun
     assert (case.asked == ["TRANSACTION_ID"]) is (found is None) and bool(case.unsure) is (found is None)
 
 
-@pytest.mark.parametrize(("usual", "counted"), [(3_000, True), (400_000, False)])
-async def test_without_a_total_the_receivers_own_records_must_speak_against_a_payment(usual, counted):
+@pytest.mark.parametrize(
+    ("usual", "onward", "counted"),
+    [(3_000, "OH-5", True), (3_000, "OH-6", False), (3_000, None, False), (400_000, None, False)],
+)
+async def test_without_a_total_a_payment_counts_only_when_it_went_to_the_same_hands(usual, onward, counted):
     lost, other = payment("TX-1", 40_000, "NB-1", incoming=False), payment("TX-2", 30_000, "DW-7", minutes_ago=20, incoming=False)
-    got = account("DW-7", [payment("TX-2", 30_000, "BC-1", minutes_ago=20)], monthly_in=usual)
-    case = Case({"BC-1": account("BC-1", [lost, other]), "DW-7": got})
+    thief = account("NB-1", [payment("TX-1", 40_000, "BC-1"), payment("TX-3", 40_000, "OH-5", minutes_ago=8, incoming=False)])
+    moved = [payment("TX-4", 30_000, onward, minutes_ago=15, incoming=False)] if onward else []
+    got = account("DW-7", [payment("TX-2", 30_000, "BC-1", minutes_ago=20), *moved], monthly_in=usual)
+    case = Case({"BC-1": account("BC-1", [lost, other]), "NB-1": thief, "DW-7": got})
     assert bool(await theft._siblings(case, [("BC-1", lost)])) is counted
     assert (case.asked == ["AMOUNT_AND_TIME"]) is not counted
+
+
+async def test_a_second_payment_to_the_same_thief_counts_without_a_total():
+    lost, more = payment("TX-1", 6_000, "NB-1", incoming=False), payment("TX-2", 4_300, "NB-1", minutes_ago=20, incoming=False)
+    case = Case({"BC-1": account("BC-1", [lost, more])})
+    assert [p.ref for _, p in await theft._siblings(case, [("BC-1", lost)])] == ["TX-2"]
+    case = Case({"BC-1": account("BC-1", [lost, more])}, claimed_amount=10_000)  # but never beyond what was lost
+    assert (await theft._siblings(case, [("BC-1", lost)]), case.asked) == ([], ["TRANSACTION_ID"])
+
+
+async def test_a_larger_loss_that_the_records_prove_is_kept_and_explained():
+    both = [payment("TX-1", 6_000, "NB-1", incoming=False), payment("TX-2", 9_000, "DW-7", minutes_ago=20, incoming=False)]
+    case = Case({"BC-1": account("BC-1", both)}, claimed_amount=10_000, claimed_refs=["TX-1", "TX-2"])
+    assert sum(p.amount for _, p in await theft.find_thefts(case)) == 15_000
+    assert any("larger than the caller said" in told for told in case.told)
+
+
+async def test_two_losses_of_the_same_amount_stay_apart():
+    both = [payment(f"TX-{n}", 10_000, f"NB-{n}", minutes_ago=10 * n, incoming=False) for n in (1, 2)]
+    case = Case({"BC-1": account("BC-1", both)}, claimed_amount=10_000, claimed_refs=["TX-2"])
+    assert [p.ref for _, p in await theft.find_thefts(case)] == ["TX-2"]
 
 
 async def test_of_two_possible_payments_the_one_to_the_same_thief_counts():
@@ -169,3 +200,77 @@ async def test_a_stranger_who_names_the_wrong_owner_is_not_believed(named, belie
     lost = payment("TX-1", 40_000, "NB-1", incoming=False)
     case = Case({"BC-1": account("BC-1", [lost], owner="Asha Roy")}, owner=False, owner_name=named)
     assert (await theft._claimed_payment(case, "TX-1") is not None) is believed
+
+
+def through_sky(receiver):
+    """Asha's money goes to SK-1, whose bank isn't connected, and on to `receiver`, who is hidden in the account records."""
+    lost = payment("TX-1", 40_000, "SK-1", minutes_ago=10, incoming=False)
+    arrived = payment("TX-1", 40_000, None, minutes_ago=10)
+    onward = payment("TX-2", 39_000, None, minutes_ago=5, incoming=False)
+    case = Case({"SK-1": replace(account("SK-1", [arrived, onward]), full=False), "NB-9": account("NB-9", [])})
+
+    async def transfer(_run, ref):
+        case.asked.append(ref)
+        return {"ref": ref, "to_account": receiver}
+
+    async def no_freezes():
+        return []
+
+    run = Run(pk=1, run_id="R-1", city=SimpleNamespace(transfer=transfer))
+    case.run.receiver, case.run.city, case.freezes = run.receiver, run.city, no_freezes
+    return case, lost
+
+
+async def test_the_trail_goes_on_through_a_bank_that_is_not_connected():
+    case, lost = through_sky("NB-9")
+    for _ in range(2):  # a transfer never changes, so it is looked up once
+        trace, accounts = await theft.follow(case, [("BC-1", lost)])
+    assert trace.holdings["NB-9"].left == 39_000 and "NB-9" in accounts
+    assert case.asked == ["TX-2"]
+
+
+async def test_money_that_comes_back_through_such_a_bank_is_returned():
+    case, lost = through_sky("BC-1")
+    trace, _ = await theft.follow(case, [("BC-1", lost)])
+    assert trace.returned == 39_000
+
+
+async def test_the_trail_ends_quietly_when_the_transfer_cannot_be_looked_up():
+    case, lost = through_sky("NB-9")
+
+    async def refused(*_):
+        raise CityError(404, "TRANSFER_NOT_FOUND", "no such transfer")
+
+    case.run.city.transfer = refused
+    trace, _ = await theft.follow(case, [("BC-1", lost)])
+    assert trace.holdings["NEON?"].left == 39_000
+
+
+@pytest.mark.parametrize(
+    ("points", "cash", "said", "not_said"),
+    [
+        (3, 0, ["40,000", "weren't sure enough"], ["taken out"]),
+        (3, 10_000, ["30,000", "weren't sure enough", "10,000", "taken out"], []),
+        (6, 0, ["40,000", "taken out"], ["sure enough"]),
+    ],
+)
+async def test_the_victim_hears_why_money_was_not_frozen(monkeypatch, points, cash, said, not_said):
+    trace = stolen("NB-1")
+    if cash:
+        trace.receive(Flow("TX-2", "NB-1", "CASH", cash, cash, NOW))
+    told = []
+
+    async def close(_case, _outcome, facts, *_):
+        told.extend(facts[1:-2])  # without the total and the advice
+
+    async def nothing():
+        return []
+
+    monkeypatch.setattr(theft, "_close", close)
+    case = Case({})
+    case.freezes = case.refresh_freezes = nothing
+    signs = [Signal("FIRST_CONTACT", 2, ""), Signal("UNUSUAL_AMOUNT", points - 2, "")]
+    await theft._finish(case, trace, {"NB-1": Assessment(signs)})
+    text = " ".join(told)
+    assert all(s in text for s in said) and not any(s in text for s in not_said)
+    assert "NB-1" not in text

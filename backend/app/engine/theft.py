@@ -10,7 +10,7 @@ from itertools import combinations
 from app import db
 from app.city.client import CityError
 from app.engine import freezing
-from app.engine.casefile import HOLDING, OPEN_ACTIONS, SAME_VICTIM, CaseFile, reply
+from app.engine.casefile import HOLDING, OPEN_ACTIONS, SAME_VICTIM, CaseFile
 from app.engine.records import CASH, Account, Payment, bank_of
 from app.engine.signals import (
     FREEZE_AT,
@@ -55,11 +55,11 @@ async def advance(case: CaseFile) -> None:
     verdict = not_a_theft(case, thefts, judged)
     if verdict:
         told = case.answer("HOW_IT_HAPPENED")
-        # Records that look innocent can be wrong, so a promised story is waited for. A quarrel is the caller's own word.
-        settled = told and (told.status != "LATER" or _how(case) == "QUARREL")
+        # Records that look innocent can be wrong, so what was promised is waited for. A quarrel is the caller's own word.
+        settled = told and (not promised(case) or _how(case) == "QUARREL")
         if settled or case.run.minutes_left() <= LIFT_BEFORE_END:
             lifting = await _lift_own_freezes(case, trace, "The report turned out not to be a theft")
-            if ending or (settled and not lifting):  # a story can still come until the end
+            if ending or (settled and not lifting):  # a proof can still come until the end
                 await _reject(case, verdict, thefts)
         return
 
@@ -79,10 +79,18 @@ async def advance(case: CaseFile) -> None:
     busy |= await freezing.keep_frozen(case, {a: h.refs for a, h in trace.holdings.items()})
     waiting = [a for a in await case.actions("ASK_CALLER", "REQUEST_FREEZE", "CONFIRM_FREEZE", "ESCALATE")
                if a["status"] in OPEN_ACTIONS]  # fmt: skip
-    told = case.answer("HOW_IT_HAPPENED")
-    promised = bool(told) and told.status == "LATER"  # a quarrel that comes out after closing can't be undone
-    if ending or not (busy or waiting or promised):
+    coming = promised(case)
+    unclear = any(u.startswith(UNCLEAR_SIBLINGS) for u in case.unsure)
+    # A quarrel that comes out after closing can't be undone. Other proof is waited for when it can change the sum.
+    wait_for = "HOW_IT_HAPPENED" in coming or (unclear and bool({*coming} - {"POLICE_REPORT"}))
+    if ending or not (busy or waiting or wait_for):
         await _finish(case, trace, judged)
+
+
+def promised(case: CaseFile) -> list[str]:
+    """What the caller said they would send later, and hasn't sent."""
+    wanted = ("HOW_IT_HAPPENED", "TRANSACTION_ID", "AMOUNT_AND_TIME", "PAYMENT_PROOF", "POLICE_REPORT")
+    return [info for info in wanted if (answer := case.answer(info)) and answer.status == "LATER"]
 
 
 async def _respect_releases(case: CaseFile) -> None:
@@ -233,10 +241,18 @@ async def _search_by_amount(case: CaseFile, own_accounts: list[str]) -> tuple[st
 
 
 async def _siblings(case: CaseFile, known: list[tuple[str, Payment]]) -> list[tuple[str, Payment]]:
-    """Thieves often empty an account in several payments. Find the ones the victim hasn't noticed."""
+    """Thieves often empty an account in several payments. Find the ones the victim hasn't noticed.
+
+    One counts only when it makes up exactly what is missing, or when the records tie it to the same thief.
+    Everything else stays a question to the caller, and is neither counted nor frozen.
+    """
     claimed, total = case.state.claimed_amount, sum(p.amount for _, p in known)
+    case.unsure[:] = [u for u in case.unsure if not u.startswith(UNCLEAR_SIBLINGS)]  # the caller may have told us since
     if claimed and total >= 0.95 * claimed:
-        case.unsure[:] = [u for u in case.unsure if not u.startswith(UNCLEAR_SIBLINGS)]
+        if total > 1.05 * claimed:
+            why = f"The caller spoke of {taka(claimed)}, and the payments that they named make {taka(total)}. The records count"
+            await case.tell_once(f"larger-{total}", "DECISION", "The loss is larger than the caller said", why,
+                                 evidence=[p.ref for _, p in known])  # fmt: skip
         return []
     refs = {p.ref for _, p in known}
     biggest = max(p.amount for _, p in known)
@@ -250,32 +266,28 @@ async def _siblings(case: CaseFile, known: list[tuple[str, Payment]]) -> list[tu
             if p.ref not in refs and near and alike:
                 found.append((victim, p))
     receivers = {p.other for _, p in known}
-    if claimed:
-        extra = those_that_fit(found, claimed - total, 0.05 * claimed, receivers)
-        why, info = (
-            f"{taka(claimed - total)} is still missing, and these payments don't make it up in one certain way",
-            "TRANSACTION_ID",
-        )
-    else:
-        # No amount to compare with, so the receiver's own records must speak against them.
-        extra = [(v, p) for v, p in found if p.other in receivers or await _receiver_looks_bad(case, p)]
-        why, info = "The caller gave no total, and the records of the receivers show too little", "AMOUNT_AND_TIME"
-    open_ones = [p.ref for v, p in found if extra is None or (not claimed and (v, p) not in extra)]
-    case.unsure[:] = [u for u in case.unsure if not u.startswith(UNCLEAR_SIBLINGS)]  # the caller may have told us since
-    if open_ones:
-        case.doubt(f"{UNCLEAR_SIBLINGS}: {', '.join(open_ones)}. They were not counted")
-        await case.tell_once(
-            "siblings", "DECISION", "Other payments could belong to this theft, so we ask", why, evidence=open_ones
-        )
-        await case.ask(info, "Only the caller can tell which of these payments were not theirs")
-    extra = extra or []
+    extra = those_that_fit(found, claimed - total, receivers) if claimed else None
+    why = "With it, the payments make exactly the amount that the caller named"
+    if extra is None:
+        why = "Its money went to the same hands as the reported payment"
+        hands = receivers.union(*[await _passed_on_to(case, p) for _, p in known])
+        extra = [(v, p) for v, p in found if p.other in receivers or await _same_hands(case, p, hands)]
+        if claimed and total + sum(p.amount for _, p in extra) > claimed:
+            extra = []  # more than the caller lost, so at least one of them is something else
+        total += sum(p.amount for _, p in extra)
+        open_ones = [p.ref for v, p in found if (v, p) not in extra]
+        if open_ones and (not claimed or total < 0.95 * claimed):
+            case.doubt(f"{UNCLEAR_SIBLINGS}: {', '.join(open_ones)}. They were not counted")
+            missing = f"{taka(claimed - total)} is still missing" if claimed else "The caller gave no total"
+            await case.tell_once("siblings", "DECISION", "Other payments could belong to this theft, so we ask",
+                                 f"{missing}, and nothing proves that these are a part of it", evidence=open_ones)  # fmt: skip
+            await case.ask("TRANSACTION_ID" if claimed else "AMOUNT_AND_TIME", "Only the caller can tell which were not theirs")
     for victim, p in extra:
         await case.tell_once(
             f"found-{p.ref}",
             "LOOKUP",
             f"Another payment belongs to this theft: {taka(p.amount)} to {p.other or p.other_bank}",
-            f"Minutes apart from the reported one, to somebody never paid before. The caller spoke of "
-            f"{taka(claimed) if claimed else 'more than one payment or gave no total'}",
+            f"Minutes apart from the reported one, to somebody never paid before. {why}",
             evidence=[p.ref],
             unsure="The caller did not name this payment",
             bank=bank_of(victim),
@@ -283,34 +295,35 @@ async def _siblings(case: CaseFile, known: list[tuple[str, Payment]]) -> list[tu
     return extra
 
 
-async def _receiver_looks_bad(case: CaseFile, payment: Payment) -> bool:
-    """Whether the account that got this payment would be a suspect by its own records."""
+async def _passed_on_to(case: CaseFile, payment: Payment) -> set[str]:
+    """The accounts that got money from this payment's receiver within an hour after it arrived."""
     account = await case.run.account(payment.other, max_age=3) if payment.other else None
-    arrived = account.payment(payment.ref) if account else None
+    until = payment.at + timedelta(hours=1)
+    sent = [p for p in (account.payments if account else []) if not p.incoming and payment.at <= p.at <= until]
+    return {p.other or await case.run.receiver(p.ref) for p in sent} - {CASH, None}
+
+
+async def _same_hands(case: CaseFile, payment: Payment, hands: set[str]) -> bool:
+    """Whether the receiver is a suspect by its own records, and sent the money where the reported theft went too."""
+    if not await _passed_on_to(case, payment) & hands:
+        return False
+    account = await case.run.account(payment.other, max_age=3)
+    arrived = account.payment(payment.ref)
     if arrived is None:
         return False
-    rule = await case.run.rule(account.bank)
-    known = account.knows(arrived)
+    rule, known = await case.run.rule(account.bank), account.knows(arrived)
     return assess(account, [arrived], rule, case.run.now(), sender_known=known, phones_in_case={}).role == "SUSPECT"
 
 
-def those_that_fit(
-    found: list[tuple[str, Payment]], missing: int, rounding: float, receivers: set[str]
-) -> list[tuple[str, Payment]] | None:
-    """The payments that together make up the missing amount. None when it isn't certain which ones do.
+def those_that_fit(found: list[tuple[str, Payment]], missing: int, receivers: set[str]) -> list[tuple[str, Payment]] | None:
+    """The payments that make up exactly the missing amount, first among those to somebody who got stolen money.
 
-    People round what they say, so `rounding` may be missing or too much, and never more: what is counted as
-    stolen must not pass what the caller lost. All together may be less, when the caller's total is not
-    complete in the records. Otherwise exactly one choice must fit, first among payments to somebody who
-    got stolen money already.
+    None when none do, or more than one choice does. An amount that is only near is no proof: people round.
     """
-    if sum(p.amount for _, p in found) <= missing + rounding:
-        return found
     for pool in ([f for f in found if f[1].other in receivers], found):
         if len(pool) > MAX_SIBLINGS:
             return None
-        choices = [c for size in range(1, len(pool) + 1) for c in combinations(pool, size)
-                   if abs(sum(p.amount for _, p in c) - missing) <= rounding]  # fmt: skip
+        choices = [c for n in range(1, len(pool) + 1) for c in combinations(pool, n) if sum(p.amount for _, p in c) == missing]
         if choices:
             return list(choices[0]) if len(choices) == 1 else None
     return None
@@ -361,7 +374,9 @@ async def follow(case: CaseFile, thefts: list[tuple[str, Payment]]) -> tuple[Tra
             account = await _account_on_trail(case, accounts, target)
             # An honest shop's payments are its own trade, so the trail ends there.
             if account and not all(_is_shop(account, flow, case.run.now()) for flow in arrived):
-                found |= {f.ref: f for f in outgoing_flows(account, arrived, frozen.get(target, 0)) if f.ref not in start}
+                for flow in outgoing_flows(account, arrived, frozen.get(target, 0)):
+                    if flow.ref not in start:
+                        found[flow.ref] = await _with_receiver(case, flow)
         if found == flows:
             break
         flows = found
@@ -369,6 +384,12 @@ async def follow(case: CaseFile, thefts: list[tuple[str, Payment]]) -> tuple[Tra
     for flow in sorted(flows.values(), key=lambda f: f.at):
         trace.receive(flow)
     return trace, accounts
+
+
+async def _with_receiver(case: CaseFile, flow: Flow) -> Flow:
+    if flow.to_account.endswith("?"):
+        flow.to_account = await case.run.receiver(flow.ref) or flow.to_account
+    return flow
 
 
 async def _account_on_trail(case: CaseFile, accounts: dict[str, Account], account_id: str) -> Account | None:
@@ -519,12 +540,23 @@ async def _tell_judgement(case: CaseFile, account: Account, judged: Assessment) 
 
 
 async def _store_trail(case: CaseFile, trace: Trace, accounts: dict[str, Account], judged: dict[str, Assessment]) -> None:
-    """Replace the stored trail. What no longer belongs to it, such as cash that was frozen in time, goes."""
-    await db.run("DELETE FROM case_flows WHERE case_pk = %s AND ref <> ALL(%s)", case.pk, [f.ref for f in trace.flows])
+    """Replace the stored trail. What no longer belongs to it, such as cash that was frozen in time, goes.
+
+    All in one piece: whoever reads meanwhile sees the whole old trail or the whole new one.
+    """
+    async with db.transaction() as connection:
+        await _replace_trail(connection, case, trace, accounts, judged)
+
+
+async def _replace_trail(
+    connection, case: CaseFile, trace: Trace, accounts: dict[str, Account], judged: dict[str, Assessment]
+) -> None:
+    await _run(connection, "DELETE FROM case_flows WHERE case_pk = %s AND ref <> ALL(%s)", case.pk, [f.ref for f in trace.flows])
     on_trail = [*trace.holdings, *(f.from_account for f in trace.flows)]
-    await db.run("DELETE FROM case_accounts WHERE case_pk = %s AND account_id <> ALL(%s)", case.pk, on_trail)
+    await _run(connection, "DELETE FROM case_accounts WHERE case_pk = %s AND account_id <> ALL(%s)", case.pk, on_trail)
     for victim in {f.from_account for f in trace.flows} - set(trace.holdings):
-        await db.run(
+        await _run(
+            connection,
             """INSERT INTO case_accounts (case_pk, account_id, bank, role) VALUES (%s, %s, %s, 'VICTIM')
                ON CONFLICT (case_pk, account_id) DO NOTHING""",
             case.pk,
@@ -535,7 +567,8 @@ async def _store_trail(case: CaseFile, trace: Trace, accounts: dict[str, Account
         assessment = judged.get(account_id)
         signals = [s.as_dict() for s in assessment.signals] if assessment else []
         role = assessment.role if assessment else "UNCLEAR"
-        await db.run(
+        await _run(
+            connection,
             """INSERT INTO case_accounts (case_pk, account_id, bank, account_type, role, stolen_in, stolen_left, score, signals)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (case_pk, account_id) DO UPDATE SET role = EXCLUDED.role, stolen_in = EXCLUDED.stolen_in,
@@ -551,12 +584,16 @@ async def _store_trail(case: CaseFile, trace: Trace, accounts: dict[str, Account
             db.json(signals),
         )
     for f in trace.flows:
-        await db.run(
+        await _run(connection, 
             """INSERT INTO case_flows (case_pk, ref, from_account, to_account, from_bank, to_bank, amount, stolen, at)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (case_pk, ref) DO UPDATE SET stolen = EXCLUDED.stolen""",
             case.pk, f.ref, f.from_account, f.to_account, bank_of(f.from_account), f.to_bank, f.amount, f.stolen, f.at,
         )  # fmt: skip
+
+
+async def _run(connection, query: str, *values) -> None:
+    await connection.execute(query, values)
 
 
 def not_a_theft(case: CaseFile, thefts: list, judged: dict[str, Assessment]) -> str | None:
@@ -645,7 +682,7 @@ THIRD_PARTY_FACTS = [
 
 
 async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -> None:
-    """Close a theft case. Every Taka is accounted for: returned, frozen, taken out, or not found in time."""
+    """Close a theft case. Every Taka is accounted for: returned, frozen, left alone because we were unsure, or taken out."""
     await case.refresh_freezes()
     held = [f for f in await case.freezes() if f["status"] in HOLDING]
     safe = [f for f in held if f["kind"] == "PERMANENT" and f["status"] == "ACTIVE"]
@@ -664,8 +701,11 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
     if frozen:
         facts.append(f"{taka(frozen)} of it is now frozen, so nobody can take it out.")
         facts.append("The banks handle the return of frozen money. We can't promise when.")
-    if missing:
-        facts.append(f"{taka(missing)} was taken out or could not be frozen in time. We are sorry about this.")
+    unsure = min(missing, _left_alone(case, trace, judged))
+    if unsure:
+        facts.append(f"We followed {taka(unsure)} of it further, but we weren't sure enough to freeze it. We are sorry about this.")
+    if missing > unsure:
+        facts.append(f"{taka(missing - unsure)} was taken out or could not be frozen in time. We are sorry about this.")
     facts.append("They should change their PIN and password, and never share a code with a caller.")
     if not police_or_later(case):
         facts.append("They should file a police report (GD) if they haven't yet.")
@@ -676,8 +716,17 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
         f"Frozen for good: {where or 'nothing'}. Returned to the victim: {taka(returned)}. "
         f"Taken out as cash: {taka(trace.cashed)}. Neither frozen nor returned in all: {taka(missing)}."
     )
+    if unsure:
+        reason += f" Of this, {taka(unsure)} was left alone because the signs were too weak for a freeze."
     evidence = [*(f.ref for f in trace.flows if f.to_account != CASH), *(f["account_id"] for f in safe)]
     await _close(case, outcome, facts, fallback, reason, evidence)
+
+
+def _left_alone(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -> int:
+    """Stolen money that is still in accounts which we chose not to freeze."""
+    return sum(
+        h.left for a, h in trace.holdings.items() if a in judged and (judged[a].role != "SUSPECT" or a in case.state.cleared)
+    )
 
 
 def police_or_later(case: CaseFile) -> bool:
@@ -706,7 +755,9 @@ async def _close(case: CaseFile, outcome: str, facts: list[str], fallback: str, 
     if case.closing:  # sent before, and the answer got lost: the same words must go again, and to nobody twice
         await case.close_again()
         return
-    first, caller = case.state.reporters[0], case.caller
+    for info in promised(case):
+        case.doubt(f"The caller promised this, and it had not come when the case closed: {info.replace('_', ' ').lower()}")
+    first, caller, reply_to = case.state.reporters[0], case.caller, None
     neutral = " ".join(THIRD_PARTY_FACTS)
     if not caller.owner:
         facts, fallback = THIRD_PARTY_FACTS, neutral
@@ -714,10 +765,10 @@ async def _close(case: CaseFile, outcome: str, facts: list[str], fallback: str, 
     message = await write_to_caller(purpose, caller.language, facts, fallback)
     if caller is not first:
         # A relative opened the case and the owner wrote later. Only the owner may hear how it ended.
-        await reply(case.run, caller.message_id, message, case.pk, final=True)
+        reply_to = [caller.message_id, message]
         message = await write_to_caller(purpose, first.language, THIRD_PARTY_FACTS, neutral)
     statement = case.statement()
     evidence = list(dict.fromkeys([*evidence, *([statement] if statement else []), *case.state.police_files]))
     unsure = f" Unsure: {'; '.join(case.unsure)}." if case.unsure else ""
     report = f"Outcome: {outcome}. {reason}{unsure}"
-    await case.close(outcome, message, report, reason, evidence)
+    await case.close(outcome, message, report, reason, evidence, reply_to)

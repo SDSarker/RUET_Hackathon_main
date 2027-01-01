@@ -70,6 +70,13 @@ async def advance(case: CaseFile) -> None:
         allowed, why = False, "The statement could not be checked before the end of the night"
     if allowed and rule.unread:
         allowed, why = False, "The bank's new rule could not be read before the end of the night"
+    now = await case.run.rule(account.bank)  # comparing took a while, and the bank may have changed its rule since
+    if now != rule:
+        rule = now
+        if await rule_is_unread(case, rule) and not ending:
+            return
+        if allowed and rule.unread:
+            allowed, why = False, "The bank's new rule could not be read before the end of the night"
     if not allowed:
         await _refuse(case, why, freeze, payment)
         return
@@ -82,7 +89,7 @@ async def advance(case: CaseFile) -> None:
     evidence = [p for p in proof.values() if p]
     documents = [d for d in (rule.release_cite,) if d]
     request = {"type": "RELEASE_FREEZE", "freeze_id": freeze["freeze_id"], "reason": why, "evidence": evidence}
-    await case.act(request, f"Ask {account.bank} to release {taka(freeze['amount'])}", why, documents=documents)
+    await case.act(request, f"Ask {account.bank} to release {taka(freeze['amount'])}", why, documents=documents, rule=rule)
 
 
 async def _account_in_question(case: CaseFile) -> Account | None:

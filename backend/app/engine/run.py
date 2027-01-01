@@ -26,6 +26,7 @@ class Run:
     connected: set[str] = field(default_factory=set)
     _accounts: dict[str, tuple[float, Account]] = field(default_factory=dict)
     _rules: dict[tuple[str, date], BankRule] = field(default_factory=dict)
+    _receivers: dict[str, str] = field(default_factory=dict)  # transfer -> who got it; this never changes
 
     @classmethod
     async def load(cls, pk: int, city: CityClient) -> "Run":
@@ -85,18 +86,30 @@ class Run:
         self._accounts[account_id] = (asked_at, account)
         return account
 
+    async def receiver(self, ref: str) -> str | None:
+        """Who got a transfer. A bank that isn't connected hides this in its account records, but not in the transfer."""
+        if ref not in self._receivers:
+            try:
+                transfer = await self.city.transfer(self.run_id, ref)
+            except CityError:
+                return None  # the trail ends here for now, and the next look asks again
+            self._receivers[ref] = transfer["to_account"]
+        return self._receivers[ref]
+
     def forget(self, account_id: str) -> None:
         self._accounts.pop(account_id, None)
 
     async def rule(self, bank: str) -> BankRule:
         """The bank's rule as of now. At midnight another document can come into force."""
-        today = self.now().date()
-        if (bank, today) not in self._rules:
+        while True:
+            today, rules = self.now().date(), self._rules
+            if (bank, today) in rules:
+                return rules[bank, today]
             rule = await rule_for(self.pk, bank, today)
-            if rule.unread:
+            if rules is self._rules:  # otherwise a rule changed while we read, and this could be the old one
+                if not rule.unread:
+                    rules[bank, today] = rule
                 return rule
-            self._rules[bank, today] = rule
-        return self._rules[bank, today]
 
     def forget_rules(self) -> None:
-        self._rules.clear()
+        self._rules = {}

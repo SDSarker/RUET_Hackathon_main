@@ -134,7 +134,7 @@ async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Ass
         return wait or bool(pending)
 
     if terms.approval_above and missing > terms.approval_above:
-        approval = await _approval(case, account, missing, terms, holding.refs)
+        approval = await _approval(case, account, missing, terms, holding.refs, rule)
         if approval is None:
             return True
         if approval:
@@ -155,20 +155,25 @@ async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Ass
         }
         if needs_night_channel(rule, f"{run.now():%H:%M}") != (bank in case.state.flip_channel):
             request["channel"] = "NIGHT"
-        await case.act(
+        sent = await case.act(
             request,
             f"Ask {bank} to freeze {taka(part)} in {account.id}",
             f"Score {judged.score}. {reasons}",
             documents=rule.sources if rule.night_desk else [terms.cite],
             unsure="" if account.full else f"{bank} isn't connected: owner and balance can't be seen",
+            rule=rule,
         )
+        if sent is False:
+            return True  # by the new rule, at the next look
         missing -= part
         if terms.single_request:
             break  # the rest would need a second request, which this bank refuses
     return True
 
 
-async def _approval(case: CaseFile, account: Account, amount: int, terms: FreezeTerms, refs: list[str]) -> str | None:
+async def _approval(
+    case: CaseFile, account: Account, amount: int, terms: FreezeTerms, refs: list[str], rule: BankRule
+) -> str | None:
     """The approval's evidence id, "" if the bank refused, or None while we wait."""
     for action in await case.actions("ESCALATE"):
         if action["request"]["account_id"] != account.id or action["status"] == "FAILED":
@@ -182,7 +187,7 @@ async def _approval(case: CaseFile, account: Account, amount: int, terms: Freeze
             return ""
     request = {"type": "ESCALATE", "account_id": account.id, "amount": amount, "evidence": [*refs, account.id]}
     why = f"{terms.cite} wants the duty manager's approval above {taka(terms.approval_above)}"
-    await case.act(request, f"Ask {account.bank} to approve freezing {taka(amount)}", why, documents=[terms.cite])
+    await case.act(request, f"Ask {account.bank} to approve freezing {taka(amount)}", why, documents=[terms.cite], rule=rule)
     return None
 
 
@@ -239,7 +244,7 @@ async def _confirm(case: CaseFile, held: dict, refs: list[str]) -> bool:
     }
     reviewed = held["status"] == "UNDER_REVIEW"
     why = "The bank changed its rule, and the freeze must meet the new one" if reviewed else "It would end by itself"
-    await case.act(request, f"Confirm the freeze of {taka(amount)} in {account}", why, documents=[terms.cite])
+    await case.act(request, f"Confirm the freeze of {taka(amount)} in {account}", why, documents=[terms.cite], rule=rule)
     return True
 
 
@@ -264,4 +269,4 @@ async def _renew(case: CaseFile, held: dict, refs: list[str]) -> None:
     if needs_night_channel(rule, f"{case.run.now():%H:%M}") != (bank in case.state.flip_channel):
         request["channel"] = "NIGHT"
     why = "It ends by itself, and the proof to confirm it isn't here yet"
-    await case.act(request, f"Renew the temporary freeze in {account}", why, documents=[terms.cite])
+    await case.act(request, f"Renew the temporary freeze in {account}", why, documents=[terms.cite], rule=rule)

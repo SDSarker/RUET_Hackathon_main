@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
+import psycopg
 import pytest
 from fastapi import Response
 
@@ -23,10 +25,10 @@ from app.engine.run import Run
 from app.engine.signals import Assessment, Signal
 from app.engine.theft import _lift_own_freezes, _respect_releases
 from app.engine.trace import Flow, Trace
-from app.engine.worker import Engine, RunWorker, TooEarly
+from app.engine.worker import LAST_READS, RECONCILE_EVERY, Engine, RunWorker, TooEarly
 from app.llm.gemini import LlmUnavailable
 from app.llm.reading import AnswerReading, MessageReading
-from app.portal import views
+from app.portal import auth, routes, views
 from app.portal.auth import User
 from app.rules import library
 from app.rules.model import DocumentRule
@@ -884,9 +886,11 @@ async def test_a_case_that_the_city_closed_is_not_called_unfinished(case):
     ("how", "minutes_left", "refused"),
     [("UNKNOWN", 40, False), ("UNKNOWN", 11, False), ("UNKNOWN", 1, True), ("QUARREL", 40, True)],
 )
-async def test_a_report_is_not_refused_while_the_story_is_promised(case, monkeypatch, how, minutes_left, refused):
+@pytest.mark.parametrize("info", ["HOW_IT_HAPPENED", "TRANSACTION_ID", "PAYMENT_PROOF", "POLICE_REPORT"])
+async def test_a_report_is_not_refused_while_something_is_promised(case, monkeypatch, info, how, minutes_left, refused):
     case.state.reporters[0].how = how
-    case.state.answers["HOW_IT_HAPPENED"] = casefile.Answer(status="LATER")
+    case.state.answers["HOW_IT_HAPPENED"] = casefile.Answer(status="AVAILABLE")
+    case.state.answers[info] = casefile.Answer(status="LATER")
     done = []
 
     async def thefts(_case):
@@ -939,8 +943,12 @@ async def test_a_report_never_joins_a_case_that_just_closed(case, error):
 
 
 async def test_an_incomplete_run_is_never_called_complete(case, engine, monkeypatch):
-    async def quick(_):
-        await db.run("UPDATE events SET handled_at = now()")
+    waits = []
+
+    async def quick(seconds):
+        waits.append(seconds)
+        if len(waits) > LAST_READS + 3:
+            raise asyncio.CancelledError
 
     for one in (event(1), event(3, "RUN_ENDED"), event(4)):  # as many events as the last number before the end, but 2 is missing
         await engine._save(case.run.pk, one)
@@ -951,8 +959,10 @@ async def test_an_incomplete_run_is_never_called_complete(case, engine, monkeypa
     monkeypatch.setattr("app.engine.worker.asyncio.sleep", quick)
     worker = RunWorker(case.run.pk, case.run.city)
     worker.run = case.run
-    await engine.real_reconcile(worker)
-    assert (await db.row("SELECT complete FROM runs"))["complete"] is False  # so a restart tries again
+    with pytest.raises(asyncio.CancelledError):
+        await engine.real_reconcile(worker)
+    assert (await db.row("SELECT complete FROM runs"))["complete"] is False
+    assert waits[-1] == RECONCILE_EVERY  # it goes on, but seldom
 
 
 async def test_a_failed_event_keeps_a_run_from_being_complete(case, engine):
@@ -1039,10 +1049,10 @@ async def test_a_rule_must_cite_a_document_that_it_names(case, monkeypatch, cite
     document = {"id": "D-11", "issuer": "BCB", "title": "Manual", "body": "A freeze names D-12, or XX-9.", "issued": "2026-01-01",
                 "effective": "2026-01-01", "replaces": None}  # fmt: skip
     if used:
-        assert (await library._prepare(document, None, "", None))["rule"]["permanent"]["cite"] == cite
+        assert (await library._prepare(document, None, "", library.Purpose("test")))["rule"]["permanent"]["cite"] == cite
     else:
         with pytest.raises(library.UnclearRule):
-            await library._prepare(document, None, "", None)
+            await library._prepare(document, None, "", library.Purpose("test"))
 
 
 async def test_health_is_not_ready_while_a_rule_cannot_be_used(case):
@@ -1062,7 +1072,7 @@ async def test_rule_changes_in_a_row_leave_one_rule_at_a_time(case, monkeypatch)
         rule = await library.rule_for(case.run.pk, "BCB", NOW.date())
         assert (rule.unread, rule.permanent) == ([new], None)
 
-    monkeypatch.setattr(library, "STORE_CHANGE", "not sql")
+    monkeypatch.setattr(library, "STORE_NEW", "not sql")
     with pytest.raises(Exception):  # noqa: B017
         await library.apply_rule_change(
             case.run.pk, {"withdrawn": "D-3", "document": document | {"id": "D-4"}, "at": NOW.isoformat()}
@@ -1192,3 +1202,399 @@ async def test_everyone_who_got_a_final_answer_is_shown_with_it(case):
     answers = (await views.case_detail(admin, case.pk))["final_answers"]
     assert {(a["message_id"], a["owner"], a["way"], a["text"]) for a in answers} == {
         ("MSG-1", False, "CLOSED_CASE", "neutral"), ("MSG-9", True, "DIRECT_REPLY", "the result")}  # fmt: skip
+
+
+# What the fifth review asked for --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def broken_steps(monkeypatch):
+    """The database refuses the last write of a case, as often as `left` says."""
+    fault, make = SimpleNamespace(left=1), casefile._step
+
+    def step(run, kind, *args, **more):
+        query, values = make(run, kind, *args, **more)
+        if kind in ("CLOSE", "ERROR") and fault.left:
+            fault.left -= 1
+            return "INSERT INTO nowhere VALUES (1)", ()
+        return query, values
+
+    monkeypatch.setattr(casefile, "_step", step)
+    return fault
+
+
+async def steps(kind):
+    return [s["title"] for s in await db.rows("SELECT title FROM steps WHERE kind = %s ORDER BY id", kind)]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("outcome", ["PARTIAL", "LOST"])
+async def test_a_close_that_we_failed_to_store_is_stored_later_and_once(case, broken_steps, restart, outcome):
+    case.run.city.closing = [None, CLOSED, CLOSED]
+    with pytest.raises(psycopg.Error):
+        await case.close("PARTIAL", "first words", "report", "why", ["TX-1"])
+    assert (case.status, (await stored(case))["status"]) == ("OPEN", "OPEN")  # neither memory nor record claims it
+    assert case.closing and (await stored(case))["closing"]
+    if restart:
+        case = CaseFile(case.run, await db.row("SELECT * FROM cases WHERE id = %s", case.pk))
+    await case.close("RECOVERED", "other words", "report", "why", [])  # the city doesn't show yet how it was closed
+    assert (case.status, (await stored(case))["status"]) == ("OPEN", "OPEN")
+    case.run.city.cases = [{"case_id": "K-1", "closed_at": NOW.isoformat(), "outcome": outcome}]
+    await case.close_again()
+    bodies = case.run.city.bodies
+    assert len(bodies) == 3 and bodies[0] == bodies[1] == bodies[2]
+    text = "first words" if outcome == "PARTIAL" else None
+    assert await stored(case) == {"status": "CLOSED", "outcome": outcome, "text": text, "closing": None}
+    assert await steps("CLOSE") == [f"Closed: {outcome.lower()}"]
+
+
+async def test_a_case_is_called_unfinished_only_when_that_is_stored(case, broken_steps):
+    with pytest.raises(psycopg.Error):
+        await case.leave_unfinished()
+    assert (case.status, (await stored(case))["status"]) == ("OPEN", "OPEN")
+    await case.leave_unfinished()
+    assert (case.status, (await stored(case))["status"], len(await steps("ERROR"))) == ("UNFINISHED", "UNFINISHED", 1)
+
+
+@pytest.mark.parametrize("second", [DOWN, CityError(500, "INTERNAL", "oops"), CityError(429, "TOO_FAST", "slow down")])
+async def test_a_plan_that_may_have_worked_is_never_dropped(case, second):
+    case.run.city.closing = [CityError(500, "INTERNAL", "oops"), second]
+    case.run.city.cases = [{"case_id": "K-1", "closed_at": NOW.isoformat(), "outcome": "PARTIAL"}]
+    for _ in range(2):
+        with pytest.raises(CityError):
+            await case.close("PARTIAL", "first words", "report", "why", [])
+    assert (await stored(case))["closing"]["body"]["message_to_caller"] == "first words"
+
+
+async def test_the_owners_last_reply_is_sent_once(case, monkeypatch):
+    sent = []
+
+    async def reply(_run, message_id, text):
+        sent.append((message_id, text))
+
+    case.run.city.reply = reply
+    await db.run(
+        "INSERT INTO messages (run_pk, id, bank, customer_id, at, payload) VALUES (%s, 'MSG-2', 'BCB', 'C-1', %s, '{}')",
+        case.run.pk,
+        NOW,
+    )
+    case.run.city.closing = [CityUnreachable("no answer"), None]
+    with pytest.raises(CityUnreachable):
+        await case.close("PARTIAL", "neutral", "report", "why", [], ["MSG-2", "last words"])
+    await case.close_again()
+    assert sent == [("MSG-2", "last words")]
+
+
+async def unclear(engine, case, generations=2):
+    """Some runs called R-1, the newest with a known inbox. Returns them from old to new, and that inbox."""
+    for n in range(generations):
+        joined = event(1, "BANK_JOINED", bank="BCB", token=f"token {n}")
+        await engine.receive(joined)
+    case.run.city.events = [joined]
+    return [r["id"] for r in await db.rows("SELECT id FROM runs ORDER BY id")], case.run.city.events
+
+
+async def reasons():
+    return [u["reason"] for u in await db.rows("SELECT reason FROM unplaced_events ORDER BY received_at")]
+
+
+async def test_many_copies_of_an_unclear_event_are_one_row_and_one_task(case, engine):
+    await unclear(engine, case)
+    case.run.city.down = True
+    for _ in range(20):
+        await engine.receive(event(2, id="MSG-2"))
+    await asyncio.sleep(0.2)
+    assert (len(engine._tasks), len(await reasons())) == (1, 1)
+    assert "could not be read" in (await reasons())[0]  # the admin sees why it waits
+    await engine.receive(event(3, id="MSG-3"))
+    assert len(engine._tasks) == 1
+    engine._sorter.cancel()
+
+
+async def test_a_moment_without_a_database_does_not_strand_an_event(case, engine, monkeypatch):
+    runs, _ = await unclear(engine, case)
+    place, calls = engine._place, []
+
+    async def flaky(one):
+        calls.append(one)
+        if len(calls) == 1:
+            raise psycopg.OperationalError("the connection is gone")
+        return await place(one)
+
+    monkeypatch.setattr(engine, "_place", flaky)
+    await engine.receive(event(2, id="MSG-2"))
+    await asyncio.wait_for(engine._sorter, 5)
+    assert (await numbers(runs[0]), await reasons()) == ([1, 2], [])
+
+
+async def test_an_event_that_cannot_be_dealt_with_holds_up_no_other(case, engine):
+    runs, _ = await unclear(engine, case)
+    query = "INSERT INTO unplaced_events (city_url, payload, received_at) VALUES ('x', %s, '2020-01-01')"
+    await db.run(query, db.json({"n": 1, "run_id": "R-404"}))
+    await engine.receive(event(2, id="MSG-2"))
+    await asyncio.sleep(0.3)
+    engine._sorter.cancel()
+    assert (await numbers(runs[0]), len(await reasons())) == ([1, 2], 1)
+
+
+async def test_with_three_runs_of_one_name_nothing_is_guessed(case, engine):
+    runs, _ = await unclear(engine, case, 3)
+    await engine._save(runs[1], event(2, id="MSG-X"))
+    await db.run(
+        """INSERT INTO actions (key, run_pk, case_pk, type, request, action_id) VALUES ('k', %s, %s, 'SEND_CODE', '{}', 'A-5')""",
+        runs[0], case.pk,
+    )  # fmt: skip
+    both, known = event(3, id="MSG-3"), event(4, "ACTION_RESULT", action_id="A-5")
+    await engine.receive(both)  # the first two runs could have sent it
+    await engine.receive(known)  # only the first one knows this action
+    await asyncio.sleep(0.3)
+    assert [await numbers(pk) for pk in runs] == [[1, 4], [1, 2], [1]]
+    assert await reasons() == ["2 of the earlier runs called R-1 could have sent it"]
+    engine._sorter.cancel()
+
+
+async def test_an_event_must_fit_in_time_between_its_neighbours(case, engine):
+    runs, _ = await unclear(engine, case, 3)
+    late = {"at": (NOW + timedelta(minutes=9)).isoformat()}
+    await engine._save(runs[0], event(4, id="MSG-4") | late)
+    await engine._save(runs[1], event(4, id="MSG-5"))  # at the start of the night, so its number 3 was not later
+    await engine.receive(event(3, id="MSG-3") | {"at": (NOW + timedelta(minutes=5)).isoformat()})
+    await asyncio.wait_for(engine._sorter, 5)
+    assert [await numbers(pk) for pk in runs] == [[1, 3, 4], [1, 4], [1]]
+
+
+async def test_an_event_waits_when_our_database_is_away_and_is_then_used_once(case, monkeypatch):
+    worker, used = RunWorker(case.run.pk, case.run.city), []
+    worker.run = case.run
+    await db.run("INSERT INTO events (run_pk, n, kind, at, payload) VALUES (%s, 1, 'MESSAGE', %s, '{}')", case.run.pk, NOW)
+
+    async def on_message(_):
+        if not used:
+            used.append("failed")
+            raise psycopg.OperationalError("the connection is gone")
+        used.append("worked")
+
+    monkeypatch.setattr(worker, "_on_message", on_message)
+    for waiting in (True, False):
+        worker._busy.add(1)
+        await worker._handle({"n": 1, "kind": "MESSAGE", "payload": {}})
+        row = await db.row("SELECT handled_at, error FROM events")
+        assert ((row["handled_at"] is None), row["error"], worker._busy) == (waiting, None, set())
+    assert used == ["failed", "worked"]
+
+
+async def test_what_comes_after_the_end_is_kept_with_the_reason(case, monkeypatch):
+    worker = working(case, monkeypatch)
+    worker.cases = {case.pk: case}
+    await db.run(
+        """INSERT INTO messages (run_pk, id, bank, customer_id, at, payload, case_pk)
+           VALUES (%s, 'MSG-1', 'BCB', 'C-1', %s, '{}', %s)""",
+        case.run.pk, NOW, case.pk,
+    )  # fmt: skip
+    case.status = "CLOSED"
+    await worker._on_caller_update({"message_id": "MSG-1", "info": "PAYMENT_PROOF", **answered("here")})
+    assert "Payment proof came too late" in await steps("DECISION")
+    assert case.state.answers["PAYMENT_PROOF"].status == "AVAILABLE"
+
+
+async def rules_change_now(case, new="D-2"):
+    document = {"id": new, "issuer": "BCB", "title": "M", "issued": "2027-01-01", "effective": "2027-01-01", "replaces": "D-1",
+                "body": "text", "attachment": None}  # fmt: skip
+    await library.apply_rule_change(case.run.pk, {"withdrawn": "D-1", "document": document, "at": NOW.isoformat()})
+    case.run.forget_rules()
+    return document
+
+
+async def old_rule(case):
+    rule = {"sets_freeze_rules": True, "permanent": {"cite": "D-1", "proofs": ["TRACE"]}}
+    await db.run("INSERT INTO documents VALUES ('D-1', 'BCB', 'M', '2026-01-01', '2026-01-01', null, '', false, %s)", db.json(rule))
+    return await case.run.rule("BCB")
+
+
+async def test_nothing_is_sent_by_a_rule_that_changed_since(case):
+    rule = await old_rule(case)
+    request = {"type": "REQUEST_FREEZE", "account_id": "BC-2", "amount": 5_000, "basis": "D-1", "evidence": ["BC-2"]}
+    assert await case.act(request, "Freeze", "why", rule=rule)
+    await rules_change_now(case)
+    assert await case.act(request, "Freeze", "why", rule=rule) is False
+    assert len(case.run.city.sent) == len(await case.actions("REQUEST_FREEZE")) == 1
+
+
+async def test_a_rule_read_while_it_changes_is_not_remembered(case, monkeypatch):
+    await old_rule(case)
+    case.run.forget_rules()
+    read = library.rule_for
+
+    async def slow(*args):
+        found = await read(*args)
+        if not changed:
+            changed.append(1)
+            await rules_change_now(case)
+        return found
+
+    changed = []
+    monkeypatch.setattr("app.engine.run.rule_for", slow)
+    assert (await case.run.rule("BCB")).unread == ["D-2"]
+
+
+async def test_a_rule_change_during_the_release_check_is_waited_for(case, monkeypatch):
+    await old_rule(case)
+    held = {"freeze_id": "FZ-1", "status": "ACTIVE", "amount": 5_000, "basis": "D-1"}
+    account = SimpleNamespace(id="BC-2", bank="BCB", freezes=[held])
+    case.state.answers["SOURCE_OF_MONEY"] = casefile.Answer(status="AVAILABLE", evidence_id="E-1", text="my salary")
+
+    async def nothing(*_, **__):
+        return None
+
+    async def found(*_, **__):
+        return account
+
+    async def yes(*_):
+        return True
+
+    async def which(*_):
+        return held, payment("TX-1", 5_000, "NB-1")
+
+    async def weigh(*_):
+        await rules_change_now(case)
+        return True, "a habit"
+
+    stubs = {"_account_in_question": found, "_identity": yes, "_find_freeze": which, "_weigh": weigh}
+    for name, stub in stubs.items():
+        monkeypatch.setattr(release, name, stub)
+    monkeypatch.setattr(CaseFile, "ask", nothing)
+    monkeypatch.setattr(Run, "account", found)
+    await release.advance(case)
+    assert case.run.city.sent == [] and case.status == "OPEN"
+
+
+async def test_a_repeated_rule_change_keeps_what_was_read(case):
+    await old_rule(case)
+    document = await rules_change_now(case)
+    read = {"sets_freeze_rules": True, "permanent": {"cite": "D-2", "proofs": ["TRACE"]}}
+    await library._store_change(case.run.pk, library._unread(document) | {"rule": read, "unread": False}, NOW.isoformat())
+    await rules_change_now(case)  # the same event again
+    rule = await case.run.rule("BCB")
+    assert (rule.permanent.cite, rule.unread) == ("D-2", [])
+
+
+async def test_rule_changes_out_of_order_end_with_the_last_one(case):
+    await old_rule(case)
+    for old, new in (("D-2", "D-3"), ("D-1", "D-2")):
+        document = {"id": new, "issuer": "BCB", "title": "M", "issued": "2027-01-01", "effective": "2027-01-01", "replaces": old,
+                    "body": "text", "attachment": None}  # fmt: skip
+        await library.apply_rule_change(case.run.pk, {"withdrawn": old, "document": document, "at": NOW.isoformat()})
+    assert (await library.rule_for(case.run.pk, "BCB", NOW.date())).unread == ["D-3"]
+
+
+async def test_a_rule_cites_only_its_own_bank_the_city_and_its_own_run(case):
+    await db.run("INSERT INTO expected_documents VALUES ('D-5', 'NEON'), ('D-6', 'CITY'), ('D-7', 'BCB')")
+    await rules_change_now(case, "D-8")
+    other = await db.row("INSERT INTO runs (city_url, run_id, fingerprint) VALUES ('x', 'R-2', 'g') RETURNING id")
+    text = "See D-5, D-6, D-7 and D-8."
+    for run, known in ((case.run.pk, {"D-6", "D-7", "D-8"}), (other["id"], {"D-6", "D-7"}), (None, {"D-6", "D-7"})):
+        assert await library._named_documents(text, "BCB", library.Purpose("test", run)) == known
+
+
+def trail(*ways):
+    found = Trace(thefts={"TX-0"}, victims={"BC-1"})
+    for n, (source, target) in enumerate(ways):
+        found.receive(Flow(f"TX-{target}", source, target, 5_000, 5_000, NOW + timedelta(minutes=n)))
+    return found
+
+
+async def test_a_reader_sees_a_whole_old_trail_or_a_whole_new_one(case):
+    old, new = trail(("BC-1", "BC-2"), ("BC-2", "BC-3")), trail(("BC-1", "BC-4"), ("BC-4", "BC-5"), ("BC-5", "BC-6"))
+    whole = [{"BC-1", "BC-2", "BC-3"}, {"BC-1", "BC-4", "BC-5", "BC-6"}]
+    await theft._store_trail(case, old, {}, {})
+    seen, writing = [], True
+
+    async def read():
+        while writing:
+            found = await views._trail(case.pk, None)
+            ends = {f[end] for f in found["flows"] for end in ("from_account", "to_account")}
+            seen.append({a["account_id"] for a in found["accounts"]})
+            assert ends == seen[-1]
+
+    reader = asyncio.create_task(read())
+    for n in range(40):
+        await theft._store_trail(case, new if n % 2 == 0 else old, {}, {})
+    writing = False
+    await reader
+    assert all(s in whole for s in seen) and len(seen) > 5
+
+
+# The optional tasks, through the same addresses that the panels use ----------------------------------------
+
+
+async def sign_in(name, bank="BCB", status="APPROVED"):
+    user = await db.row(
+        "INSERT INTO users (email, name, role, bank, password_hash, status) VALUES (%s, %s, 'BANK', %s, 'x', %s) RETURNING id",
+        f"{name}@example.test", name, bank, status,
+    )  # fmt: skip
+    await db.run(
+        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (%s, %s, now() + interval '1 hour')",
+        auth._hash_token(name),
+        user["id"],
+    )
+    return httpx.AsyncClient(transport=httpx.ASGITransport(main.app), base_url="http://test", cookies={"golden_hour_session": name})
+
+
+async def test_linked_cases_are_shown_to_the_banks_that_take_part_only(case):
+    other = await second_case(case, "C-2", "BC-9")
+    ours, foreign, suspended = await sign_in("ours"), await sign_in("foreign", "SKY"), await sign_in("out", status="SUSPENDED")
+    seen = (await ours.get(f"/api/bank/cases/{case.pk}")).json()
+    assert [link["id"] for link in seen["linked"]] == [other]
+    assert (await foreign.get(f"/api/bank/cases/{case.pk}")).status_code == 404
+    assert (await suspended.get(f"/api/bank/cases/{case.pk}")).status_code == 403
+
+
+async def test_an_officers_correction_changes_later_cases_and_says_so(case):
+    signals = [{"name": n, "points": 2, "why": n} for n in ("FIRST_CONTACT", "UNUSUAL_AMOUNT")]
+    later = await second_case(case, "C-2", "BC-9")
+    await db.run(
+        """UPDATE case_accounts SET account_type = 'PERSONAL', role = 'SUSPECT', score = 6, signals = %s
+           WHERE case_pk = %s AND account_id = 'BC-7'""",
+        db.json(signals), case.pk,
+    )  # fmt: skip
+    form, address = (
+        {"account_id": "BC-7", "should_be": "INNOCENT", "reason": "A family shop"},
+        f"/api/bank/cases/{case.pk}/corrections",
+    )
+    assert (await (await sign_in("foreign", "SKY")).post(address, json=form)).status_code == 404
+    assert (await (await sign_in("out", status="SUSPENDED")).post(address, json=form)).status_code == 403
+    ours = await sign_in("ours")
+    assert (await ours.post(address, json=form)).status_code == 201
+    source = next(a for a in (await ours.get(f"/api/bank/cases/{case.pk}")).json()["accounts"] if a["account_id"] == "BC-7")
+    assert (source["role"], source["score"], source["corrected_to"]) == ("SUSPECT", 6, "INNOCENT")  # the result stays
+
+    later = CaseFile(case.run, await db.row("SELECT * FROM cases WHERE id = %s", later))
+    judged = Assessment([Signal(s["name"], 3, s["why"]) for s in signals])
+    account = SimpleNamespace(bank="BCB", type="PERSONAL", id="BC-7")
+    correction = await theft._correction_for(later, account, judged)
+    before = judged.score, judged.role
+    judged.signals.append(Signal("OFFICER_CORRECTION", -5, "corrected"))
+    await theft._tell_correction(later, account, correction, before, judged)
+    told = (await db.row("SELECT reason FROM steps WHERE title = %s", "Used an officer's correction for BC-7"))["reason"]
+    assert "from K-1 in R-1" in told and "Score 6 became 1" in told and "suspect became innocent" in told
+
+
+async def test_an_event_without_a_run_is_shown_to_the_admin(case, engine):
+    await unclear(engine, case)
+    case.run.city.down = True
+    await engine.receive(event(2, id="MSG-2"))
+    await asyncio.sleep(0.1)
+    engine._sorter.cancel()
+    found = await routes.failures(None)
+    assert [(f["title"], f["run_id"]) for f in found] == [("Event 2 (MESSAGE) has no certain run", "R-1")]
+    assert "could not be read" in found[0]["reason"]
+
+
+async def test_the_schema_upgrades_a_reviewed_database_with_rows(case):
+    await db.run("INSERT INTO unplaced_events (city_url, payload) VALUES ('x', %s)", db.json(event(9)))
+    await db.run("ALTER TABLE unplaced_events DROP COLUMN reason")  # as it was in the reviewed version
+    await case._plan_closing({"body": {"outcome": "LOST"}, "reason": "", "sent": True})
+    await db.close_pool()
+    await db.open_pool()
+    assert await reasons() == [None]
+    assert (await stored(case))["closing"]["body"] == {"outcome": "LOST"}

@@ -15,8 +15,8 @@ function verdict(points: Points) {
 const signed = (p: number) => (p > 0 ? `+${p}` : String(p));
 
 /** An officer weighs the signs again. The total and the verdict follow at once, and the reason is kept with it. */
-export function Challenge({ account, caseId, frozen, caseOpen, onSaved, onCancel }:
-  { account: CaseAccount; caseId: number; frozen: number; caseOpen: boolean; onSaved: () => void; onCancel: () => void }) {
+export function Challenge({ account, caseId, frozen, onSaved, onCancel }:
+  { account: CaseAccount; caseId: number; frozen: number; onSaved: () => void; onCancel: () => void }) {
   const before: Points = Object.fromEntries(account.signals.map((s) => [s.name, s.points]));
   const [points, setPoints] = useState(before);
   const [error, setError] = useState("");
@@ -66,7 +66,7 @@ export function Challenge({ account, caseId, frozen, caseOpen, onSaved, onCancel
         <textarea name="reason" rows={3} minLength={5} maxLength={280} required /></label>
       <p className="hint">{!flipped
         ? `Change the points until the result is ${wasSuspect ? "no longer a freeze" : "a freeze"}. Until then you agree with the AI.`
-        : `${frozen > 0 && !now.suspect ? (caseOpen ? "The service looks at this freeze again. " : "This case is closed, so its freeze stays in place. ") : ""}Later decisions about similar accounts use your correction and show it.`}</p>
+        : `${frozen > 0 && !now.suspect ? "This case keeps its decision and its freeze. " : ""}Later decisions about similar accounts use your correction and show it.`}</p>
       {error && <p className="error" role="alert">{error}</p>}
       <button disabled={busy || !flipped}>Send challenge</button>
       <button type="button" className="quiet" onClick={onCancel}>Cancel</button>
