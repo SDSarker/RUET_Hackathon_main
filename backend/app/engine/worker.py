@@ -18,6 +18,7 @@ from app.rules.library import apply_rule_change
 
 log = logging.getLogger(__name__)
 TRIES = 4
+GUARD_LOOK = 3  # city minutes between looks at a case whose money is frozen
 
 
 class RunWorker:
@@ -71,11 +72,11 @@ class RunWorker:
                 if event["n"] in self._busy:
                     continue
                 self._busy.add(event["n"])
-                # Reading text takes seconds, so those events don't hold up the others.
-                if event["kind"] in ("MESSAGE", "ACTION_RESULT", "CALLER_UPDATE"):
-                    self._spawn(self._handle(event))
-                else:
+                # Only the start and the end of a run need an order. Nothing else may hold up the rest.
+                if event["kind"] in ("BANK_JOINED", "RUN_STARTED", "RUN_ENDED"):
                     await self._handle(event)
+                else:
+                    self._spawn(self._handle(event))
 
     async def _handle(self, event: dict) -> None:
         error = None
@@ -292,13 +293,17 @@ class RunWorker:
                 await case.save()
 
     async def _look_every_minute(self) -> None:
+        minute = 0
         while True:
             await asyncio.sleep(max(1.0, self.run.city_minutes(1)))
             self.wake()  # picks up anything that was missed
             if not self.run.started:
                 continue
+            minute += 1
             for case in [c for c in self.cases.values() if c.status == "OPEN" and not c.lock.locked()]:
-                self._spawn(self._safe_look(case))
+                # Events wake a guarded case at once, so the slow look leaves requests for urgent cases.
+                if not case.standing_guard or minute % GUARD_LOOK == 0:
+                    self._spawn(self._safe_look(case))
 
     async def _safe_look(self, case: CaseFile) -> None:
         try:

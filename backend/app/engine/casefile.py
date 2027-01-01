@@ -320,15 +320,15 @@ class CaseFile:
             action["key"],
         )
         if changed:
-            await self._use_result(action["request"], result)
+            await self._use_result(action["request"], result, action["ready_at"] or self.run.now())
         return bool(changed)
 
-    async def _use_result(self, request: dict, result: dict) -> None:
+    async def _use_result(self, request: dict, result: dict, since: datetime) -> None:
         kind = request["type"]
         account = request.get("account_id")
         bank = bank_of(account) if account else None
         if kind in ("REQUEST_FREEZE", "CONFIRM_FREEZE", "RELEASE_FREEZE"):
-            await self._use_freeze_result(request, result)
+            await self._use_freeze_result(request, result, since)
         elif kind == "ESCALATE":
             approved = result["status"] == "APPROVED"
             title = "The bank approved the large freeze" if approved else "The bank refused the approval"
@@ -338,7 +338,8 @@ class CaseFile:
             self.state.code = result["code"]
             await self.tell("RESULT", "A one-time code was sent to the registered phone", bank=bank)
 
-    async def _use_freeze_result(self, request: dict, result: dict) -> None:
+    async def _use_freeze_result(self, request: dict, result: dict, since: datetime) -> None:
+        """`since` is when the bank acted. We may hear of it later, and a freeze ends by the bank's clock."""
         kind = request["type"]
         known = await db.row(
             "SELECT * FROM freezes WHERE run_pk = %s AND freeze_id = %s",
@@ -360,10 +361,10 @@ class CaseFile:
             )
             await self.tell("RESULT", "The freeze was lifted", bank=bank)
             return
-        now, expires = self.run.now(), None
+        expires = None
         if result.get("kind") == "TEMPORARY":
             terms = (await self.run.rule(bank)).temporary
-            expires = now + timedelta(minutes=terms.minutes if terms and terms.minutes else 30)
+            expires = since + timedelta(minutes=terms.minutes if terms and terms.minutes else 30)
         await db.run(
             """INSERT INTO freezes (run_pk, freeze_id, case_pk, account_id, bank, amount, kind, status, basis, at, expires_at)
                VALUES (%s, %s, %s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s)
@@ -377,7 +378,7 @@ class CaseFile:
             request.get("amount") or known["amount"],
             result.get("kind", "PERMANENT"),
             request["basis"],
-            now,
+            since,
             expires,
         )
         amount = request.get("amount") or known["amount"]

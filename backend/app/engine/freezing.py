@@ -10,8 +10,8 @@ from app.rules.resolve import needs_night_channel
 NOT_WORTH_FREEZING = 300  # Taka: rounding and fees, not stolen money on the move
 MAX_ATTEMPTS = 5
 # A bank can end a temporary freeze earlier than its own document says. So ask for more time when a
-# third of it is gone: that is free, and waiting until the last minutes has cost a victim everything.
-RENEW_WHEN_LEFT = 2 / 3
+# quarter of it is gone: that is free, and waiting until the last minutes has cost a victim everything.
+RENEW_WHEN_LEFT = 3 / 4
 
 
 def police_file(case: CaseFile) -> str | None:

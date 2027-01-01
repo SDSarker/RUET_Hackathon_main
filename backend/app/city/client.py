@@ -27,21 +27,26 @@ class CityUnreachable(Exception):
 
 
 class RateLimiter:
-    """At most `REQUESTS_PER_SECOND` in any one second, for one run."""
+    """At most `REQUESTS_PER_SECOND` in any one second, for one run. Urgent requests go first."""
 
     def __init__(self) -> None:
         self._sent: deque[float] = deque()
-        self._lock = asyncio.Lock()
+        self._urgent_waiting = 0
 
-    async def wait(self) -> None:
-        async with self._lock:
-            now = time.monotonic()
-            while self._sent and now - self._sent[0] >= 1:
-                self._sent.popleft()
-            if len(self._sent) >= REQUESTS_PER_SECOND:
-                await asyncio.sleep(1 - (now - self._sent[0]))
-                self._sent.popleft()
+    async def wait(self, urgent: bool) -> None:
+        self._urgent_waiting += urgent
+        try:
+            while not self._has_room() or (self._urgent_waiting and not urgent):
+                await asyncio.sleep(0.02)
             self._sent.append(time.monotonic())
+        finally:
+            self._urgent_waiting -= urgent
+
+    def _has_room(self) -> bool:
+        now = time.monotonic()
+        while self._sent and now - self._sent[0] >= 1:
+            self._sent.popleft()
+        return len(self._sent) < REQUESTS_PER_SECOND
 
 
 class CityClient:
@@ -58,8 +63,10 @@ class CityClient:
 
     async def _send(self, run: str, method: str, path: str, **options) -> httpx.Response:
         """One request. Waits for its turn, and repeats only when the city says SLOW_DOWN."""
+        # Actions stop money, and files prove a theft. Looking around can wait for them.
+        urgent = method != "GET" or "/files/" in path
         while True:
-            await self._limits[run].wait()
+            await self._limits[run].wait(urgent)
             try:
                 response = await self._http.request(method, path, **options)
             except httpx.TransportError as error:
