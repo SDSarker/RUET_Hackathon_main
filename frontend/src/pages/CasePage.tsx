@@ -23,11 +23,13 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
       <p className="back"><Link to={base === "/admin" ? "/admin/cases" : "/bank"}>All cases</Link></p>
       <div className="title-row">
         <h1>{data.title}</h1><Tag code={caseState(data)} />
+        <button className="quiet print" onClick={() => print()}>Print or save the report</button>
       </div>
       {suspects.map((a) => (
         <p key={a.key} className="alert-line"><b>Suspicious account at your bank.</b> {taka(a.stolen_in)} reported stolen at {BANKS[data.home_bank]} reached {a.account_id}.
           {" "}{frozenIn(a.key) > 0 ? `${taka(frozenIn(a.key))} is frozen.` : "Nothing is frozen there now."}</p>))}
-      <div className="progress"><Track kind={data.kind} activity={data.activity} /><NowLine activity={data.activity} /></div>
+      <div className="progress"><Track kind={data.kind} activity={data.activity} stopped={data.status === "UNFINISHED"} />{data.status === "OPEN" && <NowLine activity={data.activity} />}
+        {data.status === "UNFINISHED" && <p className="doubt">The run ended before this case could be closed, so no closing report was sent. Everything that happened until then is kept below.</p>}</div>
       <dl className="facts">
         <div><dt>Case</dt><dd>{data.case_id} in {data.run_id}</dd></div>
         <div><dt>City time</dt><dd>{clock(data.opened_at)} to {data.closed_at ? clock(data.closed_at) : "now"}</dd></div>

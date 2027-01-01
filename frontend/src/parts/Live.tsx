@@ -18,7 +18,7 @@ const STAGES = {
 };
 
 /** The stations of a case, filled up to where it is now. */
-export function Track({ kind, activity }: { kind: "THEFT" | "RELEASE"; activity: Activity }) {
+export function Track({ kind, activity, stopped = false }: { kind: "THEFT" | "RELEASE"; activity: Activity; stopped?: boolean }) {
   const stages = STAGES[kind];
   const found = stages.findIndex(([code]) => code === activity.stage);
   const at = found < 0 ? 1 : found;
@@ -26,7 +26,7 @@ export function Track({ kind, activity }: { kind: "THEFT" | "RELEASE"; activity:
   return (
     <ol className="track" aria-label={`Now at: ${stages[at][1]}`}>
       {stages.map(([code, label], i) => (
-        <li key={code} className={i === at ? (code === "CLOSED" ? "done" : "now") : i < at && !skipped(i) ? "done" : i < at ? "passed" : ""}
+        <li key={code} className={i === at ? (code === "CLOSED" || stopped ? "done" : "now") : i < at && !skipped(i) ? "done" : i < at ? "passed" : ""}
           aria-current={i === at ? "step" : undefined}>{label}</li>
       ))}
     </ol>
