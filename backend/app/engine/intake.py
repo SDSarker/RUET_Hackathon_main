@@ -5,8 +5,8 @@ import logging
 import re
 
 from app import db
-from app.city.client import CityError, CityUnreachable
-from app.engine.casefile import CaseFile, CaseState, Reporter, tell
+from app.city.client import CityError
+from app.engine.casefile import CaseFile, CaseState, Reporter, reply, tell
 from app.engine.run import Run
 from app.engine.signals import taka
 from app.engine.theft import THIRD_PARTY_FACTS
@@ -49,7 +49,10 @@ async def read(run: Run, event: dict) -> MessageReading:
         )
         unsure = ""
     except LlmUnavailable:
-        reading, unsure = _plain_reading(event), "The language model was not available, so simple rules read this message"
+        reading, unsure = (
+            _plain_reading(event),
+            "The language model was not available, so simple rules read this message",
+        )
     for ref in [event["transfer_ref"], *_TRANSFER.findall(event["text"])]:
         if ref and ref.upper() not in reading.transfer_ids:
             reading.transfer_ids.insert(0, ref.upper())
@@ -97,9 +100,7 @@ class FrontDesk:
     async def handle(self, event: dict) -> CaseFile | None:
         """Returns the case that should be looked at next, if there is one."""
         reading = await read(self.run, event)
-        known = await db.row(
-            "SELECT case_pk, reply FROM messages WHERE run_pk = %s AND id = %s", self.run.pk, event["id"]
-        )
+        known = await db.row("SELECT case_pk, reply FROM messages WHERE run_pk = %s AND id = %s", self.run.pk, event["id"])
         if known["case_pk"]:
             return self.cases.get(known["case_pk"])
         if known["reply"]:
@@ -235,7 +236,7 @@ class FrontDesk:
             self.run, "DECISION", "Answered from the bank's own information", ", ".join(sources) or "No source fitted",
             message_id=event["id"], documents=sources, unsure="" if answer.answered else "The sources have no answer",
         )  # fmt: skip
-        await self._reply(event["id"], answer.message)
+        await reply(self.run, event["id"], answer.message)
 
     async def _own_records(self, customer: dict) -> str:
         lines = []
@@ -254,22 +255,7 @@ class FrontDesk:
     async def _say(self, message_id: str, language: str, facts: list[str], case_pk: int | None = None) -> None:
         purpose = Purpose("write to caller", self.run.pk, message_id, case_pk)
         fallback = " ".join(facts).replace("their", "your").replace("they", "you")
-        await self._reply(message_id, await write_to_caller(purpose, language, facts, fallback), case_pk)
-
-    async def _reply(self, message_id: str, text: str, case_pk: int | None = None) -> None:
-        for attempt in range(3):
-            try:
-                await self.run.city.reply(self.run.run_id, message_id, text)
-                break
-            except CityUnreachable:
-                await asyncio.sleep(1 + attempt)
-            except CityError as error:
-                if error.status < 500:
-                    log.warning("Reply to %s was refused: %s", message_id, error)
-                    return
-                await asyncio.sleep(1 + attempt)
-        await db.run("UPDATE messages SET reply = %s WHERE run_pk = %s AND id = %s", text, self.run.pk, message_id)
-        await tell(self.run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk)
+        await reply(self.run, message_id, await write_to_caller(purpose, language, facts, fallback), case_pk)
 
 
 def same_person(first: str | None, second: str | None) -> bool:
@@ -278,4 +264,3 @@ def same_person(first: str | None, second: str | None) -> bool:
         return False
     a, b = set(first.lower().split()), set(second.lower().split())
     return len(a & b) >= 2 or a == b
-

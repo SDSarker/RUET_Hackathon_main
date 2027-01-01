@@ -95,7 +95,7 @@ async def run_library(run_pk: int) -> list[dict]:
         if change["document"]:
             new = change["document"]
             dates = {k: date.fromisoformat(new[k]) for k in ("issued", "effective")}
-            documents[change["id"]] = new | dates
+            documents[change["id"]] = new | dates | {"withdrawn": False}
         if change["id"] in documents:
             documents[change["id"]]["withdrawn"] = change["withdrawn"]
     return list(documents.values())
@@ -106,9 +106,15 @@ async def rule_for(run_pk: int, bank: str, today: date) -> BankRule:
 
 
 async def readable_by(run_pk: int | None, bank: str, today: date) -> list[dict]:
-    """Documents in force that may answer a customer of this bank."""
+    """Documents that may answer a customer: those in force, and announcements of what comes next.
+
+    A notice about next week's move has no force yet, but a customer should hear about it. The answer
+    always sees the date from which each document counts.
+    """
     documents = await run_library(run_pk or 0)
-    return [d for d in in_force(documents, today) if d["issuer"] in (bank, "CITY")]
+    readable = [d for d in in_force(documents, today) if d["issuer"] in (bank, "CITY")]
+    coming = [d for d in documents if d["issuer"] == bank and d["issued"] <= today < d["effective"] and not d["withdrawn"]]
+    return readable + coming
 
 
 async def apply_rule_change(run_pk: int, run: str, event: dict, city: CityClient) -> None:

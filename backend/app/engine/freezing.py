@@ -9,8 +9,9 @@ from app.rules.resolve import needs_night_channel
 
 NOT_WORTH_FREEZING = 300  # Taka: rounding and fees, not stolen money on the move
 MAX_ATTEMPTS = 5
-FREEZE_MINUTES = 6
-RENEW_BEFORE = FREEZE_MINUTES + 4  # city minutes before a temporary freeze ends
+# A bank can end a temporary freeze earlier than its own document says. So ask for more time when a
+# third of it is gone: that is free, and waiting until the last minutes has cost a victim everything.
+RENEW_WHEN_LEFT = 2 / 3
 
 
 def police_file(case: CaseFile) -> str | None:
@@ -26,9 +27,7 @@ def choose_terms(case: CaseFile, rule: BankRule, amount: int) -> FreezeTerms | N
     """An ordinary freeze when its proof is complete, otherwise a temporary one."""
     permanent = rule.permanent
     if permanent:
-        police = "POLICE_REPORT" in permanent.proofs or needs_police(
-            case, rule.bank, permanent.police_report_above, amount
-        )
+        police = "POLICE_REPORT" in permanent.proofs or needs_police(case, rule.bank, permanent.police_report_above, amount)
         if not police or police_file(case):
             return permanent
     return rule.temporary
@@ -50,9 +49,7 @@ async def freeze(case: CaseFile, account: Account, holding: Holding, judged: Ass
     run, bank = case.run, account.bank
     rule = await run.rule(bank)
     mine = [f for f in await case.freezes() if f["account_id"] == account.id and f["status"] in HOLDING]
-    requests = [
-        a for a in await case.actions("REQUEST_FREEZE") if a["request"]["account_id"] == account.id
-    ]
+    requests = [a for a in await case.actions("REQUEST_FREEZE") if a["request"]["account_id"] == account.id]
     pending = [a for a in requests if a["status"] in OPEN_ACTIONS]
     missing = holding.left - sum(f["amount"] for f in mine) - sum(a["request"]["amount"] for a in pending)
     if account.free_balance() is not None:
@@ -147,9 +144,7 @@ async def keep_frozen(case: CaseFile, refs_by_account: dict[str, list[str]]) -> 
         secure = held["kind"] == "PERMANENT" and held["status"] == "ACTIVE"
         if held["status"] not in HOLDING or secure or held["account_id"] in case.state.cleared:
             continue
-        confirmations = [
-            a for a in await case.actions("CONFIRM_FREEZE") if a["request"]["freeze_id"] == held["freeze_id"]
-        ]
+        confirmations = [a for a in await case.actions("CONFIRM_FREEZE") if a["request"]["freeze_id"] == held["freeze_id"]]
         if any(a["status"] in OPEN_ACTIONS for a in confirmations):
             waiting = True
             continue
@@ -204,7 +199,8 @@ async def _renew(case: CaseFile, held: dict, refs: list[str]) -> None:
     terms = rule.temporary
     if held["kind"] != "TEMPORARY" or not terms or not terms.renewable or not held["expires_at"]:
         return
-    if (held["expires_at"] - case.run.now()).total_seconds() / 60 > RENEW_BEFORE:
+    left = (held["expires_at"] - case.run.now()).total_seconds() / 60
+    if left > RENEW_WHEN_LEFT * (terms.minutes or 30):
         return
     renewals = [a for a in await case.actions("REQUEST_FREEZE") if a["request"]["account_id"] == account]
     if any(a["status"] in OPEN_ACTIONS for a in renewals):
@@ -216,5 +212,5 @@ async def _renew(case: CaseFile, held: dict, refs: list[str]) -> None:
                "evidence": evidence}  # fmt: skip
     if needs_night_channel(rule, f"{case.run.now():%H:%M}") != (bank in case.state.flip_channel):
         request["channel"] = "NIGHT"
-    why = f"It ends at {held['expires_at'].astimezone(case.run.now().tzinfo):%H:%M}, and the proof to confirm it isn't here yet"
+    why = "It ends by itself, and the proof to confirm it isn't here yet"
     await case.act(request, f"Renew the temporary freeze in {account}", why, documents=[terms.cite])

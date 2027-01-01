@@ -4,7 +4,6 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import TypeVar
 
 from google import genai
 from google.genai import types
@@ -14,7 +13,6 @@ from app import db
 from app.config import settings
 
 log = logging.getLogger(__name__)
-Answer = TypeVar("Answer", bound=BaseModel)
 
 # US dollars for a million input and output tokens (ai.google.dev/gemini-api/docs/pricing).
 PRICES = {
@@ -57,7 +55,7 @@ def cost_of(model: str, input_tokens: int, output_tokens: int) -> float:
     return (input_tokens * price_in + output_tokens * price_out) / 1_000_000
 
 
-async def ask(
+async def ask[Answer: BaseModel](
     purpose: Purpose,
     instructions: str,
     content: str,
@@ -95,9 +93,7 @@ async def ask(
 async def _record(purpose: Purpose, model: str, response, seconds: float, error: str | None) -> None:
     usage = getattr(response, "usage_metadata", None)
     tokens_in = getattr(usage, "prompt_token_count", 0) or 0
-    tokens_out = (getattr(usage, "candidates_token_count", 0) or 0) + (
-        getattr(usage, "thoughts_token_count", 0) or 0
-    )
+    tokens_out = (getattr(usage, "candidates_token_count", 0) or 0) + (getattr(usage, "thoughts_token_count", 0) or 0)
     await db.run(
         """INSERT INTO llm_calls (run_pk, message_id, case_pk, purpose, model, input_tokens,
                                   output_tokens, cost_usd, milliseconds, error)

@@ -1,0 +1,27 @@
+# The whole deployment: the service, and Caddy in front of it for HTTPS.
+services:
+  service:
+    build: .
+    env_file: .env
+    environment:
+      COOKIE_SECURE: "true"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 40s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      SITE: ${SITE:?Set SITE in .env, such as 34-1-2-3.sslip.io}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+
+volumes:
+  certificates:

@@ -88,9 +88,7 @@ class RunWorker:
                 error = f"{type(problem).__name__}: {problem}"[:500]
                 log.exception("Event %s (%s) failed, try %s", event["n"], event["kind"], attempt + 1)
                 await asyncio.sleep(2**attempt)
-        await db.run(
-            "UPDATE events SET handled_at = now(), error = %s WHERE run_pk = %s AND n = %s", error, self.pk, event["n"]
-        )
+        await db.run("UPDATE events SET handled_at = now(), error = %s WHERE run_pk = %s AND n = %s", error, self.pk, event["n"])
         self._busy.discard(event["n"])
 
     async def _on_bank_joined(self, event: dict) -> None:
@@ -128,12 +126,16 @@ class RunWorker:
         if action is None:
             return  # the minute-by-minute look will read the result from the city
         case = self.cases[action["case_pk"]]
-        if action["type"] == "ASK_CALLER":
-            await self._use_answer(case, action["request"]["info"], event["result"])
-        async with case.lock:
-            await case.finish(action, event["result"])
-            await case.save()
+        await self._use_result(case, action, event["result"])
         await self._look(case)
+
+    async def _use_result(self, case: CaseFile, action: dict, result: dict) -> None:
+        """A caller's words are read before the action counts as done, so nobody decides without them."""
+        if action["type"] == "ASK_CALLER" and action["status"] != "DONE":
+            await self._use_answer(case, action["request"]["info"], result)
+        async with case.lock:
+            await case.finish(action, result)
+            await case.save()
 
     async def _action(self, action_id: str) -> dict | None:
         """The action may still be on its way into the database when a fast clock answers."""
@@ -145,9 +147,7 @@ class RunWorker:
         return None
 
     async def _on_caller_update(self, event: dict) -> None:
-        message = await db.row(
-            "SELECT case_pk FROM messages WHERE run_pk = %s AND id = %s", self.pk, event["message_id"]
-        )
+        message = await db.row("SELECT case_pk FROM messages WHERE run_pk = %s AND id = %s", self.pk, event["message_id"])
         case = self.cases.get(message["case_pk"]) if message else None
         if case:
             await self._use_answer(case, event["info"], event | {"status": "AVAILABLE"})
@@ -182,7 +182,10 @@ class RunWorker:
 
     async def _freeze_changed(self, freeze_id: str, status: str, title: str) -> None:
         freeze = await db.row(
-            "UPDATE freezes SET status = %s WHERE run_pk = %s AND freeze_id = %s RETURNING *", status, self.pk, freeze_id
+            "UPDATE freezes SET status = %s WHERE run_pk = %s AND freeze_id = %s RETURNING *",
+            status,
+            self.pk,
+            freeze_id,
         )
         if freeze:
             case = self.cases[freeze["case_pk"]]
@@ -264,8 +267,15 @@ class RunWorker:
     # Looking at cases -------------------------------------------------------------------------------
 
     async def _look(self, case: CaseFile) -> None:
+        if case.status != "OPEN" or not self.run.started:
+            return
+        try:
+            for action, result in await case.overdue():
+                await self._use_result(case, action, result)
+        except (CityUnreachable, CityError) as error:
+            log.warning("%s: late results could not be read: %s", case.case_id, error)
         async with case.lock:
-            if case.status != "OPEN" or not self.run.started:
+            if case.status != "OPEN":
                 return
             try:
                 await (theft if case.kind == "THEFT" else release).advance(case)
@@ -302,9 +312,7 @@ class Engine:
         self._catching_up: asyncio.Task | None = None
 
     async def start(self) -> None:
-        for record in await db.rows(
-            "SELECT id, run_id FROM runs WHERE status <> 'ENDED' AND city_url = %s", settings().city_url
-        ):
+        for record in await db.rows("SELECT id, run_id FROM runs WHERE status <> 'ENDED' AND city_url = %s", settings().city_url):
             await self._worker(record["id"])
         self._catching_up = asyncio.create_task(self.catch_up())
 
@@ -345,7 +353,9 @@ class Engine:
         else:
             fingerprint = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
             await db.run(
-                "UPDATE runs SET status = 'ENDED' WHERE city_url = %s AND run_id = %s", settings().city_url, event["run_id"]
+                "UPDATE runs SET status = 'ENDED' WHERE city_url = %s AND run_id = %s",
+                settings().city_url,
+                event["run_id"],
             )
             pk = (
                 await db.row(

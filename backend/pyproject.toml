@@ -21,7 +21,7 @@ dev = [
 ]
 
 [tool.ruff]
-line-length = 120
+line-length = 132
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
@@ -29,4 +29,5 @@ ignore = ["RUF001", "RUF002", "RUF003"]  # Bangla text is not a typing mistake
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]

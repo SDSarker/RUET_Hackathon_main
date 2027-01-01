@@ -51,7 +51,11 @@ class Trace:
         return sum(f.stolen for f in self.flows if f.to_account == CASH)
 
     def receive(self, flow: Flow) -> None:
+        """Add a transfer. They come in the order in which the money moved."""
         self.flows.append(flow)
+        if flow.from_account in self.holdings:
+            sender = self.holdings[flow.from_account]
+            sender.left = max(0, sender.left - flow.stolen)
         if flow.to_account == CASH:
             return
         holding = self.holdings.setdefault(flow.to_account, Holding())
@@ -96,6 +100,4 @@ def outgoing_flows(account: Account, arrivals: list[Flow]) -> list[Flow]:
 
 
 def theft_flow(victim: str, payment: Payment) -> Flow:
-    return Flow(
-        payment.ref, victim, payment.other or f"{payment.other_bank}?", payment.amount, payment.amount, payment.at
-    )
+    return Flow(payment.ref, victim, payment.other or f"{payment.other_bank}?", payment.amount, payment.amount, payment.at)

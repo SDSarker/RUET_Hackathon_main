@@ -73,9 +73,7 @@ class CityClient:
                 body = response.json()
             except ValueError:
                 body = {}
-            raise CityError(
-                response.status_code, body.get("error", "UNKNOWN"), body.get("message", ""), body
-            )
+            raise CityError(response.status_code, body.get("error", "UNKNOWN"), body.get("message", ""), body)
 
     async def _read(self, run: str, path: str, **options) -> httpx.Response:
         """Reading changes nothing, so it is always safe to try again."""

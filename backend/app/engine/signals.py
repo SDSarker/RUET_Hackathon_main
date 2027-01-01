@@ -84,7 +84,11 @@ def assess(
         biggest = max((p.amount for p in account.payments if p.incoming and p.ref not in arrival_refs), default=0)
         if amount > 1.5 * usual and amount > 1.5 * biggest:
             guide = rule.usual.get(account.type)
-            over = f", and above the bank's guide of {taka(guide.largest)}" if guide and guide.largest and amount > guide.largest else ""
+            over = (
+                f", and above the bank's guide of {taka(guide.largest)}"
+                if guide and guide.largest and amount > guide.largest
+                else ""
+            )
             add(Signal("OUTSIZED", 2, f"{taka(amount)} arrived, while a usual whole month is {taka(usual)}{over}"))
 
         strangers = first_time_senders(account, arrival_refs, now)
@@ -156,11 +160,7 @@ def earlier_pass_through(account: Account, ignore: set[str], first: datetime) ->
             continue
         if not timedelta(0) <= first - arrival.at <= timedelta(hours=12):
             continue
-        gone = sum(
-            p.amount
-            for p in account.payments
-            if not p.incoming and timedelta(0) <= p.at - arrival.at <= timedelta(hours=1)
-        )
+        gone = sum(p.amount for p in account.payments if not p.incoming and timedelta(0) <= p.at - arrival.at <= timedelta(hours=1))
         if gone >= 0.7 * arrival.amount:
             return True
     return False

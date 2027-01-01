@@ -12,26 +12,14 @@ class FreezeTerms(BaseModel):
 
     cite: str = Field(description="Id of the document that a request must name as its basis")
     proofs: list[Proof] = Field(description="Proof that every request needs, whatever the amount")
-    police_report_above: int | None = Field(
-        None, description="Requests ABOVE this amount also need a police report. Null if never"
-    )
-    approval_above: int | None = Field(
-        None, description="Amounts ABOVE this need an approval first. Null if never"
-    )
-    max_per_request: int | None = Field(
-        None, description="The most one request may freeze, when larger sums are split"
-    )
-    single_request: bool = Field(
-        False, description="True if a case may send only one request for an account"
-    )
+    police_report_above: int | None = Field(None, description="Requests ABOVE this amount also need a police report. Null if never")
+    approval_above: int | None = Field(None, description="Amounts ABOVE this need an approval first. Null if never")
+    max_per_request: int | None = Field(None, description="The most one request may freeze, when larger sums are split")
+    single_request: bool = Field(False, description="True if a case may send only one request for an account")
     minutes: int | None = Field(None, description="How long a temporary freeze lasts")
     renewable: bool = Field(False, description="True if asking again extends a temporary freeze")
-    confirm_proofs: list[Proof] = Field(
-        default_factory=list, description="Proof needed to confirm a temporary freeze"
-    )
-    confirm_police_report_above: int | None = Field(
-        None, description="Confirming ABOVE this amount also needs a police report"
-    )
+    confirm_proofs: list[Proof] = Field(default_factory=list, description="Proof needed to confirm a temporary freeze")
+    confirm_police_report_above: int | None = Field(None, description="Confirming ABOVE this amount also needs a police report")
 
 
 class Usual(BaseModel):

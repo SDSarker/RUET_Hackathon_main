@@ -15,7 +15,6 @@ SIM_DOUBT = timedelta(hours=72)  # CN-02 section 4
 
 
 async def advance(case: CaseFile) -> None:
-    await case.collect_overdue()
     await case.settle_unclear()
     ending = case.run.minutes_left() <= CLOSE_BEFORE_END
     if await _after_release(case, ending):
@@ -178,14 +177,10 @@ async def _after_release(case: CaseFile, ending: bool) -> bool:
 
 async def _clear_in_theft_case(freeze_id: str, case: CaseFile) -> None:
     """If this service made the freeze, the theft case must not freeze the account again."""
-    await db.run(
-        """UPDATE freezes SET status = 'RELEASED' WHERE run_pk = %s AND freeze_id = %s""", case.run.pk, freeze_id
-    )
+    await db.run("""UPDATE freezes SET status = 'RELEASED' WHERE run_pk = %s AND freeze_id = %s""", case.run.pk, freeze_id)
 
 
-async def _refuse(
-    case: CaseFile, why: str, freeze: dict | None, payment: Payment | None = None, found_freeze: bool = True
-) -> None:
+async def _refuse(case: CaseFile, why: str, freeze: dict | None, payment: Payment | None = None, found_freeze: bool = True) -> None:
     if not found_freeze:
         facts = ["We found no frozen money on their accounts.", "If a payment still fails, their branch can help."]
         await _close(case, "REJECTED", facts, why, [])
@@ -208,4 +203,3 @@ async def _close(case: CaseFile, outcome: str, facts: list[str], reason: str, ev
     evidence = list(dict.fromkeys([*evidence, *([statement] if statement else [])]))
     unsure = f" Unsure: {'; '.join(case.unsure)}." if case.unsure else ""
     await case.close(outcome, message, f"Outcome: {outcome}. {reason}{unsure}", reason, evidence)
-

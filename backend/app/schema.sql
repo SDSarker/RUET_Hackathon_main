@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS case_accounts (
     case_pk    BIGINT NOT NULL REFERENCES cases(id),
     account_id TEXT NOT NULL,
     bank       TEXT NOT NULL,
+    account_type TEXT NOT NULL DEFAULT '',
     role       TEXT NOT NULL,                   -- VICTIM, SUSPECT, UNCLEAR, INNOCENT
     stolen_in  INTEGER NOT NULL DEFAULT 0,
     stolen_left INTEGER NOT NULL DEFAULT 0,

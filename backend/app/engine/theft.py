@@ -28,10 +28,11 @@ MAX_ACCOUNTS = 25  # a trail wider than this is ordinary trade, not one theft
 WATCH_MINUTES = 30
 UNCLEAR_PATIENCE = 15  # city minutes to watch an unclear account before leaving it alone
 CLOSE_BEFORE_END = 2.5  # city minutes
+MAX_STEPS = 12  # accounts in a row on one trail
+GUARD_UNTIL = 6  # city minutes before the end; confirming a freeze again takes 3
 
 
 async def advance(case: CaseFile) -> None:
-    await case.collect_overdue()
     await case.settle_unclear()
     ending = case.run.minutes_left() <= CLOSE_BEFORE_END
 
@@ -44,7 +45,7 @@ async def advance(case: CaseFile) -> None:
 
     trace, accounts = await follow(case, thefts)
     judged = await judge(case, trace, accounts)
-    await _store_trail(case, trace, judged)
+    await _store_trail(case, trace, accounts, judged)
 
     verdict = not_a_theft(case, thefts, judged)
     if verdict:
@@ -75,9 +76,7 @@ async def advance(case: CaseFile) -> None:
 
 async def _respect_releases(case: CaseFile) -> None:
     """An account that was cleared, in this case or by its owner's request, is never frozen again."""
-    for freed in await db.rows(
-        "SELECT DISTINCT account_id FROM freezes WHERE run_pk = %s AND status = 'RELEASED'", case.run.pk
-    ):
+    for freed in await db.rows("SELECT DISTINCT account_id FROM freezes WHERE run_pk = %s AND status = 'RELEASED'", case.run.pk):
         if freed["account_id"] not in case.state.cleared:
             case.state.cleared.append(freed["account_id"])
 
@@ -224,32 +223,42 @@ async def _without_payment(case: CaseFile, ending: bool) -> None:
 
 
 async def follow(case: CaseFile, thefts: list[tuple[str, Payment]]) -> tuple[Trace, dict[str, Account]]:
-    """Walk the trail in the order in which the money moved."""
-    trace, accounts = Trace(), {}
-    queue: list[Flow] = [theft_flow(victim, payment) for victim, payment in thefts]
-    arrivals: dict[str, list[Flow]] = {}
-    sent: set[str] = {f.ref for f in queue}
-    while queue and len(accounts) < MAX_ACCOUNTS:
-        flow = queue.pop(0)
+    """Walk the trail until nothing new turns up.
+
+    Stolen money can reach one account on several ways, so how much a payment carried is only known
+    when everything before it is known. Each pass works that out again from the flows found so far.
+    """
+    start = {p.ref: theft_flow(victim, p) for victim, p in thefts}
+    flows, accounts = start, {}
+    for _ in range(MAX_STEPS):
+        arrivals: dict[str, list[Flow]] = {}
+        for flow in flows.values():
+            arrivals.setdefault(flow.to_account, []).append(flow)
+        found = dict(start)
+        for target, arrived in arrivals.items():
+            account = await _account_on_trail(case, accounts, target)
+            # An honest shop's payments are its own trade, so the trail ends there.
+            if account and not all(_is_shop(account, flow, case.run.now()) for flow in arrived):
+                found |= {f.ref: f for f in outgoing_flows(account, arrived) if f.ref not in start}
+        if found == flows:
+            break
+        flows = found
+    trace = Trace()
+    for flow in sorted(flows.values(), key=lambda f: f.at):
         trace.receive(flow)
-        target = flow.to_account
-        if target == CASH or target.endswith("?"):
-            continue
-        if target not in accounts:
-            account = await case.run.account(target, max_age=1)
-            if account is None:
-                continue
-            accounts[target] = account
-            case.banks.add(account.bank)
-        arrivals.setdefault(target, []).append(flow)
-        if _is_shop(accounts[target], flow, case.run.now()):
-            continue  # an honest shop's payments are its own trade
-        onward = [f for f in outgoing_flows(accounts[target], arrivals[target]) if f.ref not in sent]
-        sent |= {f.ref for f in onward}
-        for f in onward:
-            trace.holdings[target].left = max(0, trace.holdings[target].left - f.stolen)
-        queue += onward
     return trace, accounts
+
+
+async def _account_on_trail(case: CaseFile, accounts: dict[str, Account], account_id: str) -> Account | None:
+    if account_id in accounts:
+        return accounts[account_id]
+    if account_id == CASH or account_id.endswith("?") or len(accounts) >= MAX_ACCOUNTS:
+        return None
+    account = await case.run.account(account_id, max_age=1)
+    if account:
+        accounts[account_id] = account
+        case.banks.add(account.bank)
+    return account
 
 
 def _is_shop(account: Account, flow: Flow, now: datetime) -> bool:
@@ -348,7 +357,7 @@ async def _tell_judgement(case: CaseFile, account: Account, judged: Assessment) 
     )
 
 
-async def _store_trail(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -> None:
+async def _store_trail(case: CaseFile, trace: Trace, accounts: dict[str, Account], judged: dict[str, Assessment]) -> None:
     for victim in {f.from_account for f in trace.flows} - set(trace.holdings):
         await db.run(
             """INSERT INTO case_accounts (case_pk, account_id, bank, role) VALUES (%s, %s, %s, 'VICTIM')
@@ -362,13 +371,14 @@ async def _store_trail(case: CaseFile, trace: Trace, judged: dict[str, Assessmen
         signals = [s.as_dict() for s in assessment.signals] if assessment else []
         role = assessment.role if assessment else "UNCLEAR"
         await db.run(
-            """INSERT INTO case_accounts (case_pk, account_id, bank, role, stolen_in, stolen_left, score, signals)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """INSERT INTO case_accounts (case_pk, account_id, bank, account_type, role, stolen_in, stolen_left, score, signals)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (case_pk, account_id) DO UPDATE SET role = EXCLUDED.role, stolen_in = EXCLUDED.stolen_in,
                  stolen_left = EXCLUDED.stolen_left, score = EXCLUDED.score, signals = EXCLUDED.signals""",
             case.pk,
             account_id,
             bank_of(account_id),
+            accounts[account_id].type if account_id in accounts else "",
             "INNOCENT" if account_id in case.state.cleared else role,
             holding.arrived,
             holding.left,
@@ -458,8 +468,11 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
         if f not in safe:
             case.doubt(f"The freeze on {f['account_id']} was never made permanent, so it will end by itself")
     frozen, total = sum(f["amount"] for f in safe), trace.total
+    if safe and case.run.minutes_left() > GUARD_UNTIL:
+        await _stand_guard(case, min(frozen, total), total)
+        return
     outcome = "RECOVERED" if frozen >= 0.98 * total else "PARTIAL" if frozen else "LOST"
-    facts = [f"{taka(total)} left the account without the customer's agreement."]
+    facts = [f"{taka(total)} left the account because of a theft or a fraud."]
     if frozen:
         facts.append(f"{taka(min(frozen, total))} of it is now frozen, so nobody can take it out.")
         facts.append("The banks handle the return of frozen money. We can't promise when.")
@@ -469,7 +482,7 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
     facts.append("They should change their PIN and password, and never share a code with a caller.")
     if not police_or_later(case):
         facts.append("They should file a police report (GD) if they haven't yet.")
-    fallback = " ".join(facts).replace("the customer's", "your").replace("They should", "Please")
+    fallback = " ".join(facts).replace("They should", "Please")
     where = "; ".join(f"{taka(f['amount'])} in {f['account_id']} ({f['freeze_id']}, basis {f['basis']})" for f in safe)
     reason = (
         f"{taka(total)} was traced through {len(trace.holdings)} account(s). "
@@ -477,6 +490,33 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
     )
     evidence = [*(f.ref for f in trace.flows if f.to_account != CASH), *(f["account_id"] for f in safe)]
     await _close(case, outcome, facts, fallback, reason, evidence)
+
+
+async def _stand_guard(case: CaseFile, frozen: int, total: int) -> None:
+    """Keep the case open while a bank could still change its rule.
+
+    The city allows no action in a closed case, so a freeze that a new rule puts under review could
+    not be confirmed again. The caller doesn't have to wait for that: they get the good news now.
+    """
+    if case.standing_guard:
+        return
+    await case.stand_guard()
+    await case.tell(
+        "DECISION",
+        f"{taka(frozen)} is safe, and the case stays open to guard it",
+        "If a bank changes its rule tonight, the freezes must be confirmed again, and a closed case can't do that",
+    )
+    caller = case.state.reporters[0]
+    if not caller.owner:
+        return
+    facts = [
+        f"Good news: {taka(frozen)} of the {taka(total)} is frozen now, so nobody can take it out.",
+        "We keep watching it tonight, and will write again when the case is closed.",
+        "Please change your PIN and password, and never share a code with a caller.",
+    ]
+    purpose = Purpose("write to caller", case.run.pk, caller.message_id, case.pk)
+    text = await write_to_caller(purpose, caller.language, facts, " ".join(facts))
+    await case.reply(caller.message_id, text)
 
 
 def police_or_later(case: CaseFile) -> bool:
@@ -496,9 +536,7 @@ async def _reject(case: CaseFile, why: str, thefts: list[tuple[str, Payment]]) -
     await _close(case, "REJECTED", facts, fallback, why, [p.ref for _, p in thefts])
 
 
-async def _close(
-    case: CaseFile, outcome: str, facts: list[str], fallback: str, reason: str, evidence: list[str]
-) -> None:
+async def _close(case: CaseFile, outcome: str, facts: list[str], fallback: str, reason: str, evidence: list[str]) -> None:
     caller = case.state.reporters[0]
     if not caller.owner:
         facts, fallback = THIRD_PARTY_FACTS, " ".join(THIRD_PARTY_FACTS)

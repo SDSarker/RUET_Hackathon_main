@@ -15,11 +15,7 @@ def has_authority(issuer: str) -> bool:
 
 def in_force(documents: list[dict], today: date) -> list[dict]:
     """Documents that count today. Replaced, withdrawn and future ones are left out."""
-    current = [
-        d
-        for d in documents
-        if has_authority(d["issuer"]) and d["effective"] <= today and not d.get("withdrawn")
-    ]
+    current = [d for d in documents if has_authority(d["issuer"]) and d["effective"] <= today and not d.get("withdrawn")]
     replaced = {d["replaces"] for d in current if d["replaces"]}
     return [d for d in current if d["id"] not in replaced]
 

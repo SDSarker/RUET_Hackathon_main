@@ -16,6 +16,10 @@ log = logging.getLogger(__name__)
 OPEN_ACTIONS = ("SENDING", "UNKNOWN", "STARTED")
 HOLDING = ("STARTING", "ACTIVE", "UNDER_REVIEW")
 
+GUARD = "guard"  # note: the money is frozen, and the case waits for the end of the night
+LIST_IS_OLD = 2.5  # city minutes
+MAX_LISTS = 12
+
 
 class Reporter(BaseModel):
     """Somebody who wrote about this case."""
@@ -172,9 +176,7 @@ class CaseFile:
         request = {"type": "ASK_CALLER", "info": info, "message_id": self.caller.message_id}
         await self.act(request, f"Ask the caller for {info.replace('_', ' ').lower()}", why)
 
-    async def act(
-        self, request: dict, title: str, why: str, documents: list[str] | None = None, unsure: str = ""
-    ) -> None:
+    async def act(self, request: dict, title: str, why: str, documents: list[str] | None = None, unsure: str = "") -> None:
         """Write the action down, then send it. The order matters: see `deliver`."""
         account = request.get("account_id")
         action = await db.row(
@@ -244,14 +246,8 @@ class CaseFile:
         if not unclear:
             return
         known = {a["action_id"] for a in await db.rows("SELECT action_id FROM actions WHERE case_pk = %s", self.pk)}
-        city_case = next(
-            (c for c in (await self.run.city.run(self.run.run_id))["cases"] if c["case_id"] == self.case_id), None
-        )
-        lost = [
-            await self.run.city.action(self.run.run_id, i)
-            for i in (city_case or {}).get("action_ids", [])
-            if i not in known
-        ]
+        city_case = next((c for c in (await self.run.city.run(self.run.run_id))["cases"] if c["case_id"] == self.case_id), None)
+        lost = [await self.run.city.action(self.run.run_id, i) for i in (city_case or {}).get("action_ids", []) if i not in known]
         for action in unclear:
             match = next((a for a in lost if a["type"] == action["type"]), None)
             if match:
@@ -275,8 +271,12 @@ class CaseFile:
         request = action["request"]
         checks = [c for c in await self.actions("LIST_REQUESTS") if c["created_at"] > action["created_at"]]
         done = [c for c in checks if c["status"] == "DONE"]
-        if not done:
-            if not [c for c in checks if c["status"] in OPEN_ACTIONS]:
+        if any(c["status"] in OPEN_ACTIONS for c in checks):
+            return
+        # "Pending" is the state at that moment, so an old list is no answer.
+        old = done and (self.run.now() - done[-1]["ready_at"]).total_seconds() / 60 > LIST_IS_OLD
+        if not done or old:
+            if len(checks) < MAX_LISTS:
                 why = "A freeze request had no answer. Sending it blindly again could freeze the money twice"
                 await self.act({"type": "LIST_REQUESTS"}, "Ask the banks which requests they received", why)
             return
@@ -285,7 +285,11 @@ class CaseFile:
             if same and not await self._is_known(received):
                 if received["status"] == "PENDING":
                     return  # it worked; its result will arrive
-                await self.finish(action, {k: received[k] for k in ("status", "freeze_id", "kind", "reason") if k in received})
+                result = {k: received[k] for k in ("status", "freeze_id", "kind", "reason") if received.get(k)}
+                if "freeze_id" in result:
+                    result["kind"] = (await self.run.city.freeze(self.run.run_id, result["freeze_id"]))["kind"]
+                await self.tell("RESULT", "The unanswered request had worked", "The bank lists it")
+                await self.finish(action, result)
                 return
         await self.deliver(action)
 
@@ -296,15 +300,17 @@ class CaseFile:
         query = "SELECT 1 FROM freezes WHERE run_pk = %s AND freeze_id = %s"
         return await db.row(query, self.run.pk, received["freeze_id"]) is not None
 
-    async def collect_overdue(self) -> None:
-        """Read results whose event never reached us."""
+    async def overdue(self) -> list[tuple[dict, dict]]:
+        """Actions that are finished, with their results, whose event never reached us."""
         late = self.run.now() - timedelta(minutes=0.5)
+        found = []
         for action in await db.rows(
             "SELECT * FROM actions WHERE case_pk = %s AND status = 'STARTED' AND ready_at < %s", self.pk, late
         ):
             result = (await self.run.city.action(self.run.run_id, action["action_id"]))["result"]
             if result is not None:
-                await self.finish(action, result)
+                found.append((action, result))
+        return found
 
     async def finish(self, action: dict, result: dict) -> bool:
         """Store a result. False if it was stored before, so that it is handled once."""
@@ -393,6 +399,17 @@ class CaseFile:
             elif bank not in target:
                 target.append(bank)
 
+    @property
+    def standing_guard(self) -> bool:
+        return GUARD in self.state.notes
+
+    async def stand_guard(self) -> None:
+        self.state.notes.append(GUARD)
+        await self.save()
+
+    async def reply(self, message_id: str, text: str) -> None:
+        await reply(self.run, message_id, text, self.pk)
+
     async def close(self, outcome: str, to_caller: str, to_bank: str, reason: str, evidence: list[str]) -> None:
         body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
         try:
@@ -411,7 +428,11 @@ class CaseFile:
             self.pk,
         )
         await self.tell(
-            "CLOSE", f"Closed: {outcome.replace('_', ' ').lower()}", reason, evidence=evidence, unsure="; ".join(self.unsure)
+            "CLOSE",
+            f"Closed: {outcome.replace('_', ' ').lower()}",
+            reason,
+            evidence=evidence,
+            unsure="; ".join(self.unsure),
         )
         await self.save()
 
@@ -447,3 +468,20 @@ async def tell(
         bank,
         db.json(detail or {}),
     )
+
+
+async def reply(run: Run, message_id: str, text: str, case_pk: int | None = None) -> None:
+    """Answer a caller, and keep the answer. A bank that is down gets it a little later."""
+    for wait in (1, 2, 3):
+        try:
+            await run.city.reply(run.run_id, message_id, text)
+            break
+        except CityUnreachable:
+            await asyncio.sleep(wait)
+        except CityError as error:
+            if error.status < 500:
+                log.warning("Reply to %s was refused: %s", message_id, error)
+                return
+            await asyncio.sleep(wait)
+    await db.run("UPDATE messages SET reply = %s WHERE run_pk = %s AND id = %s", text, run.pk, message_id)
+    await tell(run, "ACTION", "Replied to the caller", text, message_id=message_id, case_pk=case_pk)

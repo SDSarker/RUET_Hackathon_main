@@ -18,16 +18,16 @@ Write every free-text field in short, plain English. Leave a field null when the
 
 
 class MessageReading(BaseModel):
-    kind: Literal[
-        "THEFT_REPORT", "RELEASE_REQUEST", "ACCOUNT_QUESTION", "GENERAL_QUESTION", "PURCHASE_QUARREL", "NO_REQUEST"
-    ] = Field(
-        description="THEFT_REPORT: money left an account without permission or through a trick. "
-        "RELEASE_REQUEST: wants frozen or blocked money back. "
-        "ACCOUNT_QUESTION: asks about the balance, payments or status of one account. "
-        "GENERAL_QUESTION: asks about services, hours, fees, rules. "
-        "PURCHASE_QUARREL: paid someone for goods or services and is unhappy about quality, delay, refund or "
-        "a mistyped number, without deceit about who was paid. "
-        "NO_REQUEST: thanks, greetings, advertising or nonsense."
+    kind: Literal["THEFT_REPORT", "RELEASE_REQUEST", "ACCOUNT_QUESTION", "GENERAL_QUESTION", "PURCHASE_QUARREL", "NO_REQUEST"] = (
+        Field(
+            description="THEFT_REPORT: money left an account without permission or through a trick. "
+            "RELEASE_REQUEST: wants frozen or blocked money back. "
+            "ACCOUNT_QUESTION: asks about the balance, payments or status of one account. "
+            "GENERAL_QUESTION: asks about services, hours, fees, rules. "
+            "PURCHASE_QUARREL: paid someone for goods or services and is unhappy about quality, delay, refund or "
+            "a mistyped number, without deceit about who was paid. "
+            "NO_REQUEST: thanks, greetings, advertising or nonsense."
+        )
     )
     language: Literal["BANGLA", "BANGLISH", "ENGLISH"]
     about_own_account: bool = Field(
