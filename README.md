@@ -6,6 +6,8 @@ RUET CSE Fest 2K27 AI Hackathon, Mission 02.
 
 When money is stolen from a bank account, it moves through other accounts and becomes cash within minutes. Golden Hour stands between the customers and the five banks of Byte City. It reads each message, follows the money, freezes it under the rules of the bank that holds it, and answers the customer. Nobody has to click anything.
 
+**Live:** panels at <https://136-85-61-180.sslip.io>, event API at `https://136-85-61-180.sslip.io/events`
+
 ## How it works
 
 ```mermaid
@@ -46,6 +48,8 @@ The first start reads the banks' 97 documents once, which takes about a minute. 
 | Logs (phone numbers are hidden) | `docker compose logs -f service` |
 
 Restarting during a run is safe. Cases, actions and events are in the database, and the service reads the events that it missed from the city's inbox.
+
+To deploy a new version: `git pull && docker compose up -d --build`. After a change in `.env`, run `docker compose up -d`. The live service runs this repository on one Google Compute Engine machine in Singapore, in `/opt/golden-hour`.
 
 ### For development
 
