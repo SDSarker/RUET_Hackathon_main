@@ -18,6 +18,7 @@ from app.rules.resolve import bank_rule, in_force
 log = logging.getLogger(__name__)
 STORE_CHANGE = """INSERT INTO run_documents (run_pk, id, document, at) VALUES (%s, %s, %s, %s)
                   ON CONFLICT (run_pk, id) DO UPDATE SET document = EXCLUDED.document"""
+STORE_NEW = STORE_CHANGE.replace("= EXCLUDED.document", "= coalesce(run_documents.document, EXCLUDED.document)")
 SCANNED_BELOW = 200  # a PDF with fewer characters than this is a picture of a page
 
 READ_RULE = """You read one document of a bank and write down its rules about FRAUD FREEZES.
@@ -61,7 +62,7 @@ async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose)
     header = f"Document {document['id']} from {document['issuer']}: {document['title']}"
     rule = await ask(purpose, READ_RULE, f"{header}\n\n{body}", DocumentRule)
     for terms in filter(None, (rule.permanent, rule.temporary)):
-        if terms.cite != document["id"] and terms.cite not in await _named_documents(body):
+        if terms.cite != document["id"] and terms.cite not in await _named_documents(body, document["issuer"], purpose):
             raise UnclearRule(f"The rule read from {document['id']} cites {terms.cite!r}, which is no document that it names")
     return {
         "id": document["id"],
@@ -76,9 +77,17 @@ async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose)
     }
 
 
-async def _named_documents(text: str) -> set[str]:
-    """The ids of known documents that a text names, as whole words."""
-    known = await db.rows("SELECT id FROM expected_documents UNION SELECT id FROM documents UNION SELECT id FROM run_documents")
+async def _named_documents(text: str, issuer: str, purpose: Purpose) -> set[str]:
+    """The ids of documents that a text names, as whole words. A bank is bound by its own and by the city's.
+
+    A document that came with a rule change exists only in its run.
+    """
+    known = await db.rows(
+        """SELECT id FROM expected_documents WHERE issuer = ANY(%(who)s) UNION SELECT id FROM documents WHERE issuer = ANY(%(who)s)
+           UNION SELECT id FROM run_documents WHERE run_pk = %(run)s AND document->>'issuer' = ANY(%(who)s)""",
+        who=[issuer, "CITY"],
+        run=purpose.run_pk,
+    )
     return {d["id"] for d in known} & set(re.findall(r"[\w-]+", text))
 
 
@@ -182,7 +191,8 @@ async def apply_rule_change(run_pk: int, event: dict) -> None:
                ON CONFLICT (run_pk, id) DO UPDATE SET withdrawn = true""",
             (run_pk, event["withdrawn"], event["at"]),
         )
-        await connection.execute(STORE_CHANGE, (run_pk, new["id"], db.json(new), event["at"]))
+        # The change can arrive twice, and what we have read of the new document by then stays.
+        await connection.execute(STORE_NEW, (run_pk, new["id"], db.json(new), event["at"]))
 
 
 async def read_changes(run_pk: int, run: str, city: CityClient) -> bool:

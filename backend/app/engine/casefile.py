@@ -11,6 +11,7 @@ from app import db
 from app.city.client import CityError, CityUnreachable
 from app.engine.records import bank_of
 from app.engine.run import DHAKA, Run
+from app.rules.model import BankRule
 
 log = logging.getLogger(__name__)
 OPEN_ACTIONS = ("SENDING", "UNKNOWN", "STARTED")
@@ -191,8 +192,18 @@ class CaseFile:
         request = {"type": "ASK_CALLER", "info": info, "message_id": self.caller.message_id}
         await self.act(request, f"Ask the caller for {info.replace('_', ' ').lower()}", why)
 
-    async def act(self, request: dict, title: str, why: str, documents: list[str] | None = None, unsure: str = "") -> None:
-        """Write the action down, then send it. The order matters: see `deliver`."""
+    async def act(
+        self, request: dict, title: str, why: str, documents: list[str] | None = None, unsure: str = "",
+        rule: BankRule | None = None,
+    ) -> bool:  # fmt: skip
+        """Write the action down, then send it. The order matters: see `deliver`.
+
+        `rule` is what the request was built on. If the bank changed it in the meantime, nothing is sent and the
+        answer is False: the next look decides by the new rule.
+        """
+        if rule and await self.run.rule(rule.bank) != rule:
+            await self.tell("DECISION", f"{rule.bank} changed its rule just now", "The request is built anew", bank=rule.bank)
+            return False
         account = request.get("account_id")
         action = await db.row(
             "INSERT INTO actions (key, run_pk, case_pk, type, request) VALUES (%s, %s, %s, %s, %s) RETURNING *",
@@ -213,6 +224,7 @@ class CaseFile:
             detail={k: v for k, v in request.items() if k not in ("type", "evidence")},
         )
         await self.deliver(action)
+        return True
 
     async def deliver(self, action: dict) -> None:
         """Send an action, or send it again after an unclear answer, always with the same key."""
@@ -450,44 +462,54 @@ class CaseFile:
         if self.closing and (outcome := await self._outcome_in_city()):
             await self._closed(outcome)
             return
-        self.status = "UNFINISHED"
-        await db.run("UPDATE cases SET status = 'UNFINISHED' WHERE id = %s", self.pk)
-        await self.tell("ERROR", "The run ended before this case was closed")
+        unsure = list(self.unsure)
+        if self.closing:
+            unsure.append("We sent an answer, and the city's record does not show that it closed the case")
+        await self._end("UNFINISHED", None, None, None, unsure, "ERROR", "The run ended before this case was closed")
 
-    async def close(self, outcome: str, to_caller: str, to_bank: str, reason: str, evidence: list[str]) -> None:
+    async def close(self, outcome: str, to_caller: str, to_bank: str, reason: str, evidence: list[str], reply_to=None) -> None:
         """Close the case. What we send is stored first, so that our record and the city's can't differ.
 
         When the answer gets lost, the case may be closed already. Then exactly the same is sent again.
+        `reply_to` is a message and its text, for an owner who wrote after a relative had opened the case.
         """
-        if not self.closing:
+        first_try = not self.closing
+        if first_try:
             body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
-            await self._plan_closing({"body": body, "reason": reason, "sent": False})
-        await self.close_again()
+            await self._plan_closing({"body": body, "reason": reason, "reply_to": reply_to})
+        await self.close_again(first_try)
 
-    async def close_again(self) -> None:
+    async def close_again(self, first_try: bool = False) -> None:
         plan = self.closing
+        if plan.get("reply_to"):
+            await self._reply_once(*plan["reply_to"])
         try:
             await self.run.city.close_case(self.run.run_id, self.case_id, plan["body"])
         except CityError as error:
             if error.code == "RUN_FINISHED":
                 await self.leave_unfinished()
-                return
-            if error.code != "CASE_CLOSED":
-                if error.status == 504:
-                    await self._plan_closing(plan | {"sent": True})
-                elif not plan["sent"]:
-                    await self._plan_closing(None)  # certainly not closed, so the next try may say something new
+            elif error.code == "CASE_CLOSED":
+                if outcome := await self._outcome_in_city():
+                    await self._closed(outcome)
+                else:  # how it was closed can't be seen yet, so nothing is claimed: the next look asks again
+                    log.warning("%s is closed, but the city does not show how", self.case_id)
+            else:
+                # Only a clear no lets the next try say something new. Otherwise an earlier try may have worked.
+                clear = error.code == "BANK_UNAVAILABLE" or (error.status < 500 and error.status != 429)
+                if clear and (first_try or await self._outcome_in_city() is None):
+                    await self._plan_closing(None)
                 raise
-            await self._closed(await self._outcome_in_city() or plan["body"]["outcome"])
             return
-        except CityUnreachable:
-            await self._plan_closing(plan | {"sent": True})
-            raise
         await self._closed(plan["body"]["outcome"])
 
+    async def _reply_once(self, message_id: str, text: str) -> None:
+        query = "SELECT 1 FROM messages WHERE run_pk = %s AND id = %s AND reply = %s"
+        if not await db.row(query, self.run.pk, message_id, text):
+            await reply(self.run, message_id, text, self.pk, final=True)
+
     async def _plan_closing(self, plan: dict | None) -> None:
-        self.closing = plan
         await db.run("UPDATE cases SET closing = %s WHERE id = %s", db.json(plan) if plan else None, self.pk)
+        self.closing = plan
 
     async def _outcome_in_city(self) -> str | None:
         """How the city's record says that this case was closed, or None if it is open there."""
@@ -495,34 +517,44 @@ class CaseFile:
         return next((c["outcome"] for c in cases if c["case_id"] == self.case_id and c["closed_at"]), None)
 
     async def _closed(self, outcome: str) -> None:
-        body, reason = self.closing["body"], self.closing["reason"]
+        body, reason, unsure = self.closing["body"], self.closing["reason"], list(self.unsure)
         to_caller, to_bank = body["message_to_caller"], body["report_to_bank"]
         if outcome != body["outcome"]:  # then our words belong to another ending, and nobody may think they were sent
-            self.doubt(
+            unsure.append(
                 f"The city closed this case as {outcome}. We had sent {body['outcome']}, so what the caller read isn't known"
             )
             to_caller, to_bank = None, None
-        self.status, self.outcome, self.closing = "CLOSED", outcome, None
-        await db.run(
-            """UPDATE cases SET status = 'CLOSED', outcome = %s, message_to_caller = %s, report_to_bank = %s,
-                                closed_at = %s, closing = NULL WHERE id = %s""",
-            outcome,
-            to_caller,
-            to_bank,
-            self.run.now(),
-            self.pk,
-        )
-        await self.tell(
-            "CLOSE",
-            f"Closed: {outcome.replace('_', ' ').lower()}",
-            reason,
-            evidence=body["evidence"],
-            unsure="; ".join(self.unsure),
-        )
-        await self.save()
+        title = f"Closed: {outcome.replace('_', ' ').lower()}"
+        await self._end("CLOSED", outcome, to_caller, to_bank, unsure, "CLOSE", title, reason, body["evidence"])
+
+    async def _end(
+        self, status: str, outcome: str | None, to_caller: str | None, to_bank: str | None, unsure: list[str],
+        kind: str, title: str, reason: str = "", evidence: list[str] | None = None,
+    ) -> None:  # fmt: skip
+        """Store the last state, its step in the story and the end of the plan in one piece, and only then believe it.
+
+        If this fails, the plan is still there, and the next look finds out again how the case ended.
+        """
+        async with db.transaction() as connection:
+            ended = await connection.execute(
+                """UPDATE cases SET status = %s, outcome = %s, message_to_caller = %s, report_to_bank = %s, unsure = %s,
+                     closed_at = CASE WHEN %s = 'CLOSED' THEN %s::timestamptz END, closing = NULL
+                   WHERE id = %s AND status = 'OPEN'""",
+                (status, outcome, to_caller, to_bank, unsure, status, self.run.now(), self.pk),
+            )
+            if ended.rowcount:
+                step = _step(self.run, kind, title, reason, case_pk=self.pk, evidence=evidence, unsure="; ".join(unsure))
+                await connection.execute(*step)
+        self.status, self.outcome, self.unsure, self.closing = status, outcome, unsure, None
 
 
-async def tell(
+async def tell(run: Run, kind: str, title: str, reason: str = "", **more) -> None:
+    """Add one step to the story."""
+    query, values = _step(run, kind, title, reason, **more)
+    await db.run(query, *values)
+
+
+def _step(
     run: Run,
     kind: str,
     title: str,
@@ -535,11 +567,10 @@ async def tell(
     unsure: str = "",
     bank: str | None = None,
     detail: dict | None = None,
-) -> None:
-    """Add one step to the story."""
-    await db.run(
-        """INSERT INTO steps (run_pk, case_pk, message_id, at, kind, title, reason, documents, evidence, unsure, bank, detail)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+) -> tuple[str, tuple]:
+    query = """INSERT INTO steps (run_pk, case_pk, message_id, at, kind, title, reason, documents, evidence, unsure, bank, detail)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+    return query, (
         run.pk,
         case_pk,
         message_id,

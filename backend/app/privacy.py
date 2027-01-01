@@ -2,24 +2,45 @@
 
 import logging
 import re
+import unicodedata
 
 # Byte City numbers look like 01XXX-130417. Real Bangladeshi formats are covered too,
 # because callers type whatever they like.
-# How people group the digits. Dashes of every kind count, and characters that can't be seen.
-_BETWEEN = r"[\s.\-/()\u00ad\u00b7\u2010-\u2015\u2212\u200b-\u200f\u2022\u2060\ufe58\ufe63\uff0d\uff0e\ufeff]{0,4}"
+_BETWEEN = r"[\s.\-/()]{0,3}"  # how people group the digits
+_X = r"[\dXx]"
+# Not inside a word or a number, and not in an id such as TX-0171... A longer label, such as phone-, is no id.
+_START = r"(?:(?<![A-Za-z0-9_])(?<![A-Z]-)|(?<=[A-Za-z]{3}[a-z]-)|(?<=[A-Z]{5}-))"
 _PHONE = re.compile(
-    r"(?<![\w-])(?:\+?88)?0?1[\dXx]{3}[\s-]?[\dXx]{3}[\s-]?[\dXx]{3}(?![\w])"
-    rf"|(?<![\w-])\(?(?:(?:\+|00)?88{_BETWEEN}0?|0){_BETWEEN}1[\dXx](?:{_BETWEEN}[\dXx]){{8}}(?![\w])"
+    rf"{_START}(?:(?:\+?88)?0?1{_X}{{3}}[\s-]?{_X}{{3}}[\s-]?{_X}{{3}}"
+    rf"|\(?(?:(?:\+|00)?8{_BETWEEN}8{_BETWEEN}0?|0){_BETWEEN}1(?:{_BETWEEN}{_X}){{9}})(?![A-Za-z0-9_])"
 )
+_SIGNS = {"Pd": "-", "Zs": " "}  # Unicode's groups of dashes and of spaces
+
+
+def _plain(text: str) -> tuple[str, list[int]]:
+    """The text as the pattern expects it, and where each of its characters stands in the original.
+
+    Digits of every script become 0-9, dashes become "-", and characters that can't be seen are left out.
+    """
+    signs, places = [], []
+    for place, sign in enumerate(text):
+        group = unicodedata.category(sign)
+        if group in ("Cf", "Mn", "Me") or sign == "\u00ad":
+            continue
+        signs.append(
+            str(int(sign)) if group == "Nd" else "-" if sign == "\u2212" else "." if sign in "·•．。" else _SIGNS.get(group, sign)
+        )
+        places.append(place)
+    return "".join(signs), places
 
 
 def mask_phones(text: str) -> str:
-    """Replace every phone number in `text`. Bangla digits are recognised as well, and those of other scripts."""
-    plain = text if text.isascii() else "".join(str(int(c)) if c.isdecimal() else c for c in text)
+    """Replace every phone number in `text`, in whatever way it is written. Nothing else changes."""
+    plain, places = (text, range(len(text))) if text.isascii() else _plain(text)
     pieces, last = [], 0
     for match in _PHONE.finditer(plain):
-        pieces += [text[last : match.start()], "[phone hidden]"]
-        last = match.end()
+        pieces += [text[last : places[match.start()]], "[phone hidden]"]
+        last = places[match.end() - 1] + 1
     return "".join([*pieces, text[last:]])
 
 

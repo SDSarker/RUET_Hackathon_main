@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS unplaced_events (
     received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- An index entry has a size limit and an event hasn't, so a repeat is recognised by its hash.
+ALTER TABLE unplaced_events ADD COLUMN IF NOT EXISTS reason TEXT;  -- why it has no place yet
 ALTER TABLE unplaced_events DROP CONSTRAINT IF EXISTS unplaced_events_pkey;
 CREATE UNIQUE INDEX IF NOT EXISTS unplaced_events_once ON unplaced_events (city_url, md5(payload::text));
 

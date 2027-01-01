@@ -232,6 +232,9 @@ async def failures(user: Admin) -> list[dict]:
              SELECT e.received_at, 'Event', 'Event ' || e.n || ' (' || e.kind || ') failed', e.error, NULL, NULL,
                     NULL, r.run_id FROM events e JOIN runs r ON r.id = e.run_pk WHERE e.error IS NOT NULL
              UNION ALL
+             SELECT u.received_at, 'Event', 'Event ' || (u.payload->>'n') || ' (' || (u.payload->>'kind') || ') has no certain run',
+                    coalesce(u.reason, 'It was not looked at yet'), NULL, NULL, NULL, u.payload->>'run_id' FROM unplaced_events u
+             UNION ALL
              SELECT l.at, 'Language model', l.purpose || ' failed on ' || l.model, l.error, NULL, c.case_id, c.id, r.run_id
                FROM llm_calls l LEFT JOIN cases c ON c.id = l.case_pk LEFT JOIN runs r ON r.id = l.run_pk
                WHERE l.error IS NOT NULL

@@ -90,13 +90,15 @@ class Run:
 
     async def rule(self, bank: str) -> BankRule:
         """The bank's rule as of now. At midnight another document can come into force."""
-        today = self.now().date()
-        if (bank, today) not in self._rules:
+        while True:
+            today, rules = self.now().date(), self._rules
+            if (bank, today) in rules:
+                return rules[bank, today]
             rule = await rule_for(self.pk, bank, today)
-            if rule.unread:
+            if rules is self._rules:  # otherwise a rule changed while we read, and this could be the old one
+                if not rule.unread:
+                    rules[bank, today] = rule
                 return rule
-            self._rules[bank, today] = rule
-        return self._rules[bank, today]
 
     def forget_rules(self) -> None:
-        self._rules.clear()
+        self._rules = {}
