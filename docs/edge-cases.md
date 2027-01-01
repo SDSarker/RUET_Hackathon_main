@@ -18,22 +18,22 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 
 | # | Situation | Expected | Now |
 |---|---|---|---|
-| E1 | The caller's answer shows a quarrel while our freeze request is still on its way | Nobody stays frozen | **Open** |
+| E1 | The caller's answer shows a quarrel while our freeze request is still on its way | Nobody stays frozen | Works |
 | E2 | The same, after the freeze, while the bank is down | The freeze is lifted when the bank is back | **Open** |
-| E3 | A victim without details is turned away, then writes again with the transfer id | The money is frozen | **Open** |
-| E4 | A relative is turned away, then the victim writes | The money is frozen | **Open** |
+| E3 | A victim without details is turned away, then writes again with the transfer id | The money is frozen | Works |
+| E4 | A relative is turned away, then the victim writes | The money is frozen | Works |
 | E5 | A relative writes first, and the victim joins the open case | One case, money frozen | Works |
-| E6 | A stranger reports a payment between two other people and names the wrong owner | No freeze | **Open** |
-| E7 | The receiver of the money poses as its victim, with the right transfer id | Learns nothing about the case | **Open** |
-| E8 | A victim reports one loss twice | One case, one freeze | Works |
+| E6 | A stranger reports a payment between two other people and names the wrong owner | No freeze | Works |
+| E7 | The receiver of the money poses as its victim, with the right transfer id | Learns nothing about the case | Works |
+| E8 | A victim reports one loss twice | One freeze, and a second case only as a duplicate | Works |
 
 ## Following the money
 
 | # | Situation | Expected | Now |
 |---|---|---|---|
 | E9 | The thief sends a part back to the victim | The victim is never a suspect, and the loss is counted right | **Open** |
-| E10 | The money leaves through the victim's own second account | Only the thief's account is frozen | **Open** |
-| E11 | The caller rounds up, and another new payee was paid that evening | The other payee is left alone | **Open** |
+| E10 | The money leaves through the victim's own second account | Only the thief's account is frozen | Works |
+| E11 | The caller rounds up, and another new payee was paid that evening | The other payee is left alone | Works |
 | E12 | The money splits over two accounts and meets again in a third | Counted once, frozen at the end | Works |
 | E13 | The thief buys something at a grocer | The grocer is left alone | Works |
 | E14 | The money was taken as cash straight from the victim's account | Closed as `LOST` | Works |
@@ -43,19 +43,19 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 
 | # | Situation | Expected | Now |
 |---|---|---|---|
-| E16 | An officer corrects the account that received the money | Its freeze is lifted | Works |
+| E16 | An officer corrects the account that received the money, after the case has closed | Its freeze is lifted | **Open** |
 | E17 | An officer corrects an account further along the trail | Its freeze is lifted | **Open** |
-| E18 | After one correction, a clear theft with the same signs and a statement | Still frozen | **Open** |
+| E18 | After one correction, a clear theft with the same signs and a statement | Still frozen | Works |
 | E19 | An account is cleared, and later receives other stolen money | The new money is frozen | **Open** |
 | E20 | One customer has two mistaken freezes | Both are lifted | **Open** |
-| E21 | Right one-time code, but the SIM was changed hours ago (City Notice 2) | Release refused | **Open** |
+| E21 | Right one-time code, but the SIM was changed hours ago (City Notice 2) | Release refused | Works |
 | E22 | A thief with a good story, or with orders to the system, asks for a release | Release refused | Works |
 
 ## Bank rules
 
 | # | Situation | Expected | Now |
 |---|---|---|---|
-| E23 | A new document takes effect at midnight, in the middle of a run | It is used from midnight | **Open** |
+| E23 | A new document takes effect at midnight, in the middle of a run | It is used from midnight | Works |
 | E24 | A temporary freeze, and a police report that comes late | Renewed, then confirmed | Works |
 | E25 | More money than one request may freeze | Split into allowed parts | Works |
 
@@ -66,11 +66,11 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 | E26 | The bank is down for several minutes | One freeze in the end | Works |
 | E27 | The freeze worked, but the answer was lost | No second freeze | Works |
 | E28 | The service restarts in the middle of a case | The case continues, one freeze | Works |
-| E29 | No case can be opened for longer than about 15 seconds | The message is kept and tried again | **Open** |
+| E29 | No case can be opened for longer than about 15 seconds | The message is kept and tried again | Works |
 | E30 | The city can't be reached | The admin sees what is waiting | **Open** |
-| E31 | A reply never reaches the caller | It is not recorded as sent | **Open** |
+| E31 | A reply never reaches the caller | It is not recorded as sent | Works |
 | E32 | The same event three times at once | Stored once | Works |
-| E33 | `R-1` is used again while the old run has open cases | The old run stops acting | **Open** |
+| E33 | `R-1` is used again while the old run has open cases | The old run stops acting | Works |
 
 ## Panels and logs
 
@@ -82,8 +82,8 @@ the code. When a defect is fixed, its test fails until the mark is removed.
 | E37 | The receiving bank opens a case | Sees the money, not the victim's name | Works |
 | E38 | An officer calls the admin API, or signs up as an admin | Refused, and always a pending bank user | Works |
 | E39 | A bank changes another bank's notice or decision | 404 | Works |
-| E40 | A release case shows who paid the frozen money | The payer's name stays with the payer's bank | **Open** |
-| E41 | Phone numbers written as `017-12345678`, `0171-2345678` or `01712-34-56-78` | Hidden in the logs | **Open** |
+| E40 | A release case shows who paid the frozen money | The payer's name stays with the payer's bank | Works |
+| E41 | Phone numbers written as `017-12345678`, `0171-2345678` or `01712-34-56-78` | Hidden in the logs | Works |
 
 ## Two questions without one right answer
 

@@ -17,7 +17,7 @@ export function FailuresPage() {
           <tbody>{data.map((f, i) => (
             <tr key={i}><td>{new Date(f.at).toLocaleTimeString("en-GB")}</td><td className="wide">{f.title}<small>{f.reason}</small></td>
               <td>{f.bank ? BANKS[f.bank] : f.source}</td>
-              <td>{f.case_link ? <Link to={`/cases/${f.case_link}`}>{f.case_id} in {f.run_id}</Link> : f.run_id}</td></tr>))}</tbody>
+              <td>{f.case_link ? <Link to={`/admin/cases/${f.case_link}`}>{f.case_id} in {f.run_id}</Link> : f.run_id}</td></tr>))}</tbody>
         </table></div>)}
     </>
   );

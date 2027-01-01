@@ -25,7 +25,35 @@ export type Freeze = {
   at: string; expires_at: string | null; case_id?: string; case_link?: number; run_id?: string;
 };
 export type Line = { at: string; kind: "ASKED" | "AVAILABLE" | "LATER" | "NONE" | "REPLIED" | "FINAL" | "CLOSED"; info: string | null; text: string; files: number };
+export type Waiting = { type: string; info: string | null; bank: string | null; amount: number | null; account: string | null; ready_at: string | null; unclear: boolean };
+/** What is happening to an open case at this moment. */
+export type Activity = {
+  stage: "REPORTED" | "TRACED" | "JUDGED" | "FROZEN" | "CLOSED"; waiting: Waiting[];
+  thinking: { purpose: string; seconds: number } | null;
+};
+export type LiveRun = { id: number; run_id: string; now: string | null; starts_at: string; ends_at: string | null; seconds_per_minute: number };
+export type Board = {
+  run: LiveRun | null; cases: (ListedCase & { activity: Activity })[];
+  arriving: { id: string; bank: string; at: string; text: string; customer: string; kind: string | null; thinking: Activity["thinking"] }[];
+};
+export type Terms = {
+  cite: string; proofs: string[]; police_report_above: number | null; approval_above: number | null; max_per_request: number | null;
+  single_request: boolean; minutes: number | null; renewable: boolean; confirm_proofs: string[]; confirm_police_report_above: number | null;
+};
+export type Rule = {
+  permanent: Terms | null; temporary: Terms | null; release_proofs: string[]; night_desk: { starts: string; ends: string } | null;
+};
+export type BankRule = Rule & { bank: string; release_cite: string | null; sources: string[]; unread: string[] };
+export type RuleDocument = {
+  id: string; issuer: string; title: string; effective: string; replaces: string | null; in_force: boolean; body: string | null; rule: Rule | null;
+};
+export type CaseRules = { today: string; rules: BankRule[]; documents: RuleDocument[] };
+export type Alert = {
+  case_link: number; case_id: string; case_status: string; run_id: string; account_id: string; stolen_in: number; score: number;
+  home_bank: string; corrected_to: string | null; frozen: number; at: string;
+};
 export type CaseDetail = ListedCase & {
+  activity: Activity;
   viewer_is_home: boolean; cost_usd: number; llm_calls: number;
   final_answers: { message_id: string; to: string; owner: boolean; at: string; way: "CLOSED_CASE" | "DIRECT_REPLY"; text: string }[];
   report_to_bank: string | null; steps: Step[]; accounts: CaseAccount[]; flows: Flow[]; freezes: Freeze[];
@@ -36,6 +64,8 @@ export type CaseDetail = ListedCase & {
 export const BANKS: Record<string, string> = {
   BCB: "Byte City Bank", DOEL: "Doel Wallet", NEON: "Neon Bank", OHB: "Old Harbour Bank", SKY: "Skyline Bank",
 };
+
+export const ACCESS_CHANGED = "golden-hour-access-changed";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -49,6 +79,8 @@ export async function api<T>(path: string, method = "GET", body?: unknown): Prom
   });
   const data = await response.json().catch(() => null);
   if (!response.ok) {
+    // The session ended, or an administrator changed this person's access: the panel checks who is here again.
+    if ((response.status === 401 || response.status === 403) && !path.startsWith("/auth/")) dispatchEvent(new Event(ACCESS_CHANGED));
     const detail = data?.detail;
     const message = typeof detail === "string" ? detail : detail?.[0]?.msg ?? "The service did not answer. Try again.";
     throw new ApiError(response.status, message);
@@ -67,7 +99,9 @@ export function useLive<T>(path: string, everySeconds = 5) {
       const fresh = await api<T>(path);
       if (current.current === path) { setData(fresh); setError(undefined); }
     } catch (problem) {
-      if (current.current === path) setError(problem as ApiError);
+      if (current.current !== path) return;
+      setError(problem as ApiError);
+      if ([401, 403].includes((problem as ApiError).status)) setData(undefined);  // no longer allowed to see it
     }
   }, [path]);
   useEffect(() => {

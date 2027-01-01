@@ -47,7 +47,7 @@ async def theft_from_bcb_to_neon(night) -> None:
     await night.wait(6)
 
 
-@pytest.mark.parametrize("path", ["cases", "cases/1", "freezes", "notices", "documents", "runs"])
+@pytest.mark.parametrize("path", ["cases", "cases/1", "freezes", "notices", "documents", "runs", "live", "alerts", "cases/1/rules"])
 @pytest.mark.parametrize("status", ["PENDING", "SUSPENDED"])
 async def test_nothing_is_shown_before_approval_or_while_suspended(browser, path, status):
     client = await signed_up(browser, "NEON", status)
@@ -78,7 +78,7 @@ async def test_the_other_bank_sees_the_money_but_not_the_customer(night, browser
 
 async def test_an_officer_can_not_use_the_admin_panel(browser):
     client = await signed_up(browser, "NEON")
-    for path in ("overview", "cases", "messages", "failures", "officers"):
+    for path in ("overview", "cases", "messages", "failures", "officers", "live", "cases/1/rules"):
         assert (await client.get(f"/api/admin/{path}")).status_code == 403
     assert (await client.put("/api/admin/officers/1", json={"status": "APPROVED"})).status_code == 403
 
@@ -109,7 +109,6 @@ async def test_nobody_can_sign_up_as_an_admin(browser):
     assert user == {"role": "BANK", "status": "PENDING"}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="release._weigh writes the payer's name into steps of the other bank")
 async def test_the_payer_of_a_frozen_payment_stays_a_secret_of_the_payers_bank(night, browser, monkeypatch):
     from app.llm.reading import StatementCheck
 
@@ -128,3 +127,42 @@ async def test_the_payer_of_a_frozen_payment_stays_a_secret_of_the_payers_bank(n
     await night.wait(6)
     client = await signed_up(browser, "NEON")
     assert "Secret Payer" not in (await client.get("/api/bank/cases/1")).text
+
+
+# The live board, the rules and the alerts ------------------------------------------------------------------
+
+
+async def test_the_live_board_shows_a_question_only_to_the_customers_bank(night, browser):
+    await theft_from_bcb_to_neon(night)
+    await db.run("UPDATE cases SET status = 'OPEN'")
+    await db.run("UPDATE runs SET status = 'RUNNING', clock_started = now()")
+    await db.run("UPDATE actions SET status = 'STARTED' WHERE type = 'ASK_CALLER'")
+    seen = {}
+    for bank in ("BCB", "NEON", "OHB"):
+        answer = await (await signed_up(browser, bank)).get("/api/bank/live")
+        assert answer.status_code == 200
+        seen[bank] = answer
+    [home], [other] = seen["BCB"].json()["cases"], seen["NEON"].json()["cases"]
+    assert home["activity"]["stage"] == other["activity"]["stage"] == "FROZEN"
+    assert "HOW_IT_HAPPENED" in [w["info"] for w in home["activity"]["waiting"]]
+    assert "HOW_IT_HAPPENED" not in seen["NEON"].text and "Asha" not in seen["NEON"].text and "BC-1" not in seen["NEON"].text
+    assert seen["OHB"].json()["cases"] == [] and seen["OHB"].json()["arriving"] == []
+
+
+async def test_every_bank_on_a_case_sees_the_rules_but_only_its_own_documents_in_full(night, browser):
+    await theft_from_bcb_to_neon(night)
+    found = (await (await signed_up(browser, "BCB")).get("/api/bank/cases/1/rules")).json()
+    assert [r["bank"] for r in found["rules"]] == ["BCB", "NEON"]
+    neon = next(d for d in found["documents"] if d["id"] == "NEON-RULE")
+    assert neon["rule"]["permanent"]["proofs"] == ["TRACE", "ACCOUNT_CHECK"] and neon["body"] is None
+    assert next(d for d in found["documents"] if d["id"] == "BCB-RULE")["body"] == "text"
+    assert (await (await signed_up(browser, "OHB")).get("/api/bank/cases/1/rules")).status_code == 404
+
+
+async def test_the_bank_that_holds_a_suspicious_account_is_alerted(night, browser):
+    await theft_from_bcb_to_neon(night)
+    answer = await (await signed_up(browser, "NEON")).get("/api/bank/alerts")
+    [alert] = answer.json()
+    assert (alert["account_id"], alert["home_bank"], alert["frozen"]) == ("NB-1", "BCB", 40_000)
+    assert "Asha" not in answer.text and "BC-1" not in answer.text
+    assert (await (await signed_up(browser, "BCB")).get("/api/bank/alerts")).json() == []
