@@ -361,7 +361,9 @@ async def follow(case: CaseFile, thefts: list[tuple[str, Payment]]) -> tuple[Tra
             account = await _account_on_trail(case, accounts, target)
             # An honest shop's payments are its own trade, so the trail ends there.
             if account and not all(_is_shop(account, flow, case.run.now()) for flow in arrived):
-                found |= {f.ref: f for f in outgoing_flows(account, arrived, frozen.get(target, 0)) if f.ref not in start}
+                for flow in outgoing_flows(account, arrived, frozen.get(target, 0)):
+                    if flow.ref not in start:
+                        found[flow.ref] = await _with_receiver(case, flow)
         if found == flows:
             break
         flows = found
@@ -369,6 +371,12 @@ async def follow(case: CaseFile, thefts: list[tuple[str, Payment]]) -> tuple[Tra
     for flow in sorted(flows.values(), key=lambda f: f.at):
         trace.receive(flow)
     return trace, accounts
+
+
+async def _with_receiver(case: CaseFile, flow: Flow) -> Flow:
+    if flow.to_account.endswith("?"):
+        flow.to_account = await case.run.receiver(flow.ref) or flow.to_account
+    return flow
 
 
 async def _account_on_trail(case: CaseFile, accounts: dict[str, Account], account_id: str) -> Account | None:
@@ -645,7 +653,7 @@ THIRD_PARTY_FACTS = [
 
 
 async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -> None:
-    """Close a theft case. Every Taka is accounted for: returned, frozen, taken out, or not found in time."""
+    """Close a theft case. Every Taka is accounted for: returned, frozen, left alone because we were unsure, or taken out."""
     await case.refresh_freezes()
     held = [f for f in await case.freezes() if f["status"] in HOLDING]
     safe = [f for f in held if f["kind"] == "PERMANENT" and f["status"] == "ACTIVE"]
@@ -664,8 +672,11 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
     if frozen:
         facts.append(f"{taka(frozen)} of it is now frozen, so nobody can take it out.")
         facts.append("The banks handle the return of frozen money. We can't promise when.")
-    if missing:
-        facts.append(f"{taka(missing)} was taken out or could not be frozen in time. We are sorry about this.")
+    unsure = min(missing, _left_alone(case, trace, judged))
+    if unsure:
+        facts.append(f"We followed {taka(unsure)} of it further, but we weren't sure enough to freeze it. We are sorry about this.")
+    if missing > unsure:
+        facts.append(f"{taka(missing - unsure)} was taken out or could not be frozen in time. We are sorry about this.")
     facts.append("They should change their PIN and password, and never share a code with a caller.")
     if not police_or_later(case):
         facts.append("They should file a police report (GD) if they haven't yet.")
@@ -676,8 +687,17 @@ async def _finish(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -
         f"Frozen for good: {where or 'nothing'}. Returned to the victim: {taka(returned)}. "
         f"Taken out as cash: {taka(trace.cashed)}. Neither frozen nor returned in all: {taka(missing)}."
     )
+    if unsure:
+        reason += f" Of this, {taka(unsure)} was left alone because the signs were too weak for a freeze."
     evidence = [*(f.ref for f in trace.flows if f.to_account != CASH), *(f["account_id"] for f in safe)]
     await _close(case, outcome, facts, fallback, reason, evidence)
+
+
+def _left_alone(case: CaseFile, trace: Trace, judged: dict[str, Assessment]) -> int:
+    """Stolen money that is still in accounts which we chose not to freeze."""
+    return sum(
+        h.left for a, h in trace.holdings.items() if a in judged and (judged[a].role != "SUSPECT" or a in case.state.cleared)
+    )
 
 
 def police_or_later(case: CaseFile) -> bool:

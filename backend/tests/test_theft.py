@@ -1,12 +1,16 @@
 """Who may be frozen when a story is strange. All people, accounts and payments are made up."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from app.city.client import CityError
 from app.engine import theft
 from app.engine.casefile import Answer, CaseState, Reporter
-from app.engine.trace import Trace, outgoing_flows, theft_flow
+from app.engine.run import Run
+from app.engine.signals import Assessment, Signal
+from app.engine.trace import Flow, Trace, outgoing_flows, theft_flow
 from app.rules.model import BankRule
 from tests.builders import NOW, account, payment
 
@@ -169,3 +173,77 @@ async def test_a_stranger_who_names_the_wrong_owner_is_not_believed(named, belie
     lost = payment("TX-1", 40_000, "NB-1", incoming=False)
     case = Case({"BC-1": account("BC-1", [lost], owner="Asha Roy")}, owner=False, owner_name=named)
     assert (await theft._claimed_payment(case, "TX-1") is not None) is believed
+
+
+def through_sky(receiver):
+    """Asha's money goes to SK-1, whose bank isn't connected, and on to `receiver`, who is hidden in the account records."""
+    lost = payment("TX-1", 40_000, "SK-1", minutes_ago=10, incoming=False)
+    arrived = payment("TX-1", 40_000, None, minutes_ago=10)
+    onward = payment("TX-2", 39_000, None, minutes_ago=5, incoming=False)
+    case = Case({"SK-1": replace(account("SK-1", [arrived, onward]), full=False), "NB-9": account("NB-9", [])})
+
+    async def transfer(_run, ref):
+        case.asked.append(ref)
+        return {"ref": ref, "to_account": receiver}
+
+    async def no_freezes():
+        return []
+
+    run = Run(pk=1, run_id="R-1", city=SimpleNamespace(transfer=transfer))
+    case.run.receiver, case.run.city, case.freezes = run.receiver, run.city, no_freezes
+    return case, lost
+
+
+async def test_the_trail_goes_on_through_a_bank_that_is_not_connected():
+    case, lost = through_sky("NB-9")
+    for _ in range(2):  # a transfer never changes, so it is looked up once
+        trace, accounts = await theft.follow(case, [("BC-1", lost)])
+    assert trace.holdings["NB-9"].left == 39_000 and "NB-9" in accounts
+    assert case.asked == ["TX-2"]
+
+
+async def test_money_that_comes_back_through_such_a_bank_is_returned():
+    case, lost = through_sky("BC-1")
+    trace, _ = await theft.follow(case, [("BC-1", lost)])
+    assert trace.returned == 39_000
+
+
+async def test_the_trail_ends_quietly_when_the_transfer_cannot_be_looked_up():
+    case, lost = through_sky("NB-9")
+
+    async def refused(*_):
+        raise CityError(404, "TRANSFER_NOT_FOUND", "no such transfer")
+
+    case.run.city.transfer = refused
+    trace, _ = await theft.follow(case, [("BC-1", lost)])
+    assert trace.holdings["NEON?"].left == 39_000
+
+
+@pytest.mark.parametrize(
+    ("points", "cash", "said", "not_said"),
+    [
+        (3, 0, ["40,000", "weren't sure enough"], ["taken out"]),
+        (3, 10_000, ["30,000", "weren't sure enough", "10,000", "taken out"], []),
+        (6, 0, ["40,000", "taken out"], ["sure enough"]),
+    ],
+)
+async def test_the_victim_hears_why_money_was_not_frozen(monkeypatch, points, cash, said, not_said):
+    trace = stolen("NB-1")
+    if cash:
+        trace.receive(Flow("TX-2", "NB-1", "CASH", cash, cash, NOW))
+    told = []
+
+    async def close(_case, _outcome, facts, *_):
+        told.extend(facts[1:-2])  # without the total and the advice
+
+    async def nothing():
+        return []
+
+    monkeypatch.setattr(theft, "_close", close)
+    case = Case({})
+    case.freezes = case.refresh_freezes = nothing
+    signs = [Signal("FIRST_CONTACT", 2, ""), Signal("UNUSUAL_AMOUNT", points - 2, "")]
+    await theft._finish(case, trace, {"NB-1": Assessment(signs)})
+    text = " ".join(told)
+    assert all(s in text for s in said) and not any(s in text for s in not_said)
+    assert "NB-1" not in text
