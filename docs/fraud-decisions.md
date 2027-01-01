@@ -26,9 +26,13 @@ The amounts are compared with **the account's own history**, not with fixed limi
 
 Only payments that are large next to what arrived carry stolen money on. Otherwise a grocer who sold rice to a thief would become a suspect. Many small payments count too when together they move half of what arrived. The trail ends at honest shops, and at the victim when money comes back. It is calculated again at every look, so new transfers are followed at once. See [`trace.py`](../backend/app/engine/trace.py).
 
+## More than one stolen payment
+
+Thieves often empty an account in several payments. When the caller names one of them and the amount is not complete, we look for others: minutes apart, and to somebody who was never paid before. They count only if they fit the missing amount together. If more than one choice fits, none is counted and we ask the caller.
+
 ## Corrections by officers
 
-When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. The same account gets 5 points less, or more, in a later case. Another account of the same type with similar signs gets 1, so that one customer's story can't stop the freeze of the next clear theft. The case shows the correction. It changes the balance but can't decide alone: it never counts as one of the two signs.
+When an officer says that a decision was wrong, the signs of that account are kept with the officer's reason. The same account gets 5 points less, or more, in a later case. Another account of the same type with similar signs gets 1, so that one customer's story can't stop the freeze of the next clear theft. The case shows the correction, where it came from, and the score before and after. It changes the balance but can't decide alone: it never counts as one of the two signs.
 
 ## Bank rules
 

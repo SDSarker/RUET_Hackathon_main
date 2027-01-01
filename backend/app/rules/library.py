@@ -5,7 +5,7 @@ import io
 import logging
 from datetime import date
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from pypdf import PdfReader
 
 from app import db
@@ -35,6 +35,10 @@ Rules:
 READ_SCAN = "Write down the full text of this scanned document, word for word, as plain text."
 
 
+class UnclearRule(Exception):
+    """The model's reading of a document can't be right, so it isn't used and the document is read again."""
+
+
 class ScannedText(BaseModel):
     text: str
 
@@ -53,6 +57,9 @@ async def _prepare(document: dict, city: CityClient, run: str, purpose: Purpose)
             body = (await ask(purpose, READ_SCAN, "The document is attached.", ScannedText, [pdf])).text
     header = f"Document {document['id']} from {document['issuer']}: {document['title']}"
     rule = await ask(purpose, READ_RULE, f"{header}\n\n{body}", DocumentRule)
+    for terms in filter(None, (rule.permanent, rule.temporary)):
+        if terms.cite not in f"{header}\n{body}":
+            raise UnclearRule(f"The rule read from {document['id']} cites {terms.cite!r}, which isn't in the document")
     return {
         "id": document["id"],
         "issuer": document["issuer"],
@@ -75,7 +82,7 @@ async def prepare_library(city: CityClient) -> int:
         [d["id"] for d in listed],
         [d["issuer"] for d in listed],
     )
-    known = {d["id"] for d in await db.rows("SELECT id FROM documents")}
+    known = {d["id"] for d in await db.rows("SELECT id, rule FROM documents") if is_valid(d["rule"])}
     missing = [d for d in listed if d["id"] not in known]
 
     async def add(document: dict) -> bool:
@@ -86,13 +93,22 @@ async def prepare_library(city: CityClient) -> int:
             return False
         await db.run(
             """INSERT INTO documents (id, issuer, title, issued, effective, replaces, body, is_pdf, rule)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING""",
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) 
+               ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, rule = EXCLUDED.rule""",
             *(row[k] for k in ("id", "issuer", "title", "issued", "effective", "replaces", "body", "is_pdf")),
             db.json(row["rule"]) if row["rule"] else None,
         )
         return True
 
     return (await asyncio.gather(*(add(document) for document in missing))).count(False)
+
+
+def is_valid(rule: dict | None) -> bool:
+    """Whether a stored rule holds what code can follow. An older version checked less."""
+    try:
+        return rule is None or bool(DocumentRule.model_validate(rule))
+    except ValidationError:
+        return False
 
 
 async def missing_documents(issuer: str | None = None) -> list[str]:
@@ -109,6 +125,9 @@ async def missing_documents(issuer: str | None = None) -> list[str]:
 async def run_library(run_pk: int) -> list[dict]:
     """The documents as they stand in one run."""
     documents = {d["id"]: d | {"withdrawn": False} for d in await db.rows("SELECT * FROM documents")}
+    for document in documents.values():
+        if not is_valid(document["rule"]):
+            document |= {"rule": None, "unread": True}
     for change in await db.rows("SELECT * FROM run_documents WHERE run_pk = %s", run_pk):
         if change["document"]:
             new = change["document"]
@@ -162,8 +181,8 @@ async def read_changes(run_pk: int, run: str, city: CityClient) -> bool:
     ):
         try:
             row = await _prepare(change["document"]["source"], city, run, Purpose("read rule change", run_pk))
-        except LlmUnavailable:
-            log.warning("%s could not be read yet", change["document"]["id"])
+        except (LlmUnavailable, UnclearRule) as error:
+            log.warning("%s could not be read yet: %s", change["document"]["id"], error)
             continue
         await _store_change(run_pk, row, change["at"])
         changed = True

@@ -5,9 +5,10 @@ import re
 
 # Byte City numbers look like 01XXX-130417. Real Bangladeshi formats are covered too,
 # because callers type whatever they like.
+_BETWEEN = r"[\s.\-/()]{0,3}"  # how people group the digits
 _PHONE = re.compile(
     r"(?<![\w-])(?:\+?88)?0?1[\dXx]{3}[\s-]?[\dXx]{3}[\s-]?[\dXx]{3}(?![\w])"
-    r"|(?<![\w-])01[\dXx](?:[\s-]?[\dXx]){8}(?![\w])"  # digits grouped in any other way
+    rf"|(?<![\w-])\(?(?:(?:\+|00)?88{_BETWEEN}0?|0){_BETWEEN}1[\dXx](?:{_BETWEEN}[\dXx]){{8}}(?![\w])"
 )
 _BANGLA_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 

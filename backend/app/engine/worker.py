@@ -273,7 +273,7 @@ class RunWorker:
             # A police report may support a theft, but not invent one. So it is compared with what was known before it.
             files = {f["id"] for f in result["attachments"]}
             reports = {f: r for f, r in readings.items() if f in files and r and r.file_kind == "POLICE_REPORT"}
-            known = {p.ref: p.amount for _, p in await theft.find_thefts(case)} if reports else {}
+            known = {p.ref: p.amount for _, p in await theft.find_thefts(case, leads=False)} if reports else {}
             for file_id, report in reports.items():
                 await self._check_police_report(case, report, file_id, known)
             state.answers[info] = Answer(
@@ -305,7 +305,7 @@ class RunWorker:
             named = {r.upper() for r in (*reading.transfer_ids, *reading.file_transfer_ids)} if reading else set()
             unproven = name in reports and not case.state.police_files[name]["matches"]
             target = case.state.leads if unproven else case.state.claimed_refs
-            target += sorted(named - written - {*case.state.leads, *case.state.claimed_refs})
+            target += sorted(named - written - {*target, *case.state.claimed_refs})
         case.state.claimed_refs += sorted(written - set(case.state.claimed_refs))
 
     async def _read_answer(self, case: CaseFile, info: str, result: dict) -> dict[str, AnswerReading | None]:
@@ -422,6 +422,8 @@ class Engine:
         query = "SELECT id FROM runs WHERE (status <> 'ENDED' OR complete = false) AND city_url = %s"
         for record in await db.rows(query, settings().city_url):
             await self._worker(record["id"])
+        for waiting in await db.rows("SELECT payload FROM unplaced_events WHERE city_url = %s", settings().city_url):
+            self._sort_later(waiting["payload"])
 
     async def stop(self) -> None:
         for task in [*self._reconciling.values(), *self._tasks]:
@@ -446,7 +448,15 @@ class Engine:
             if pk is not None:
                 (await self._worker(pk)).wake()
                 return
-        # Its run is unclear. The city keeps every event in the inbox, so nothing is lost if we stop here.
+            # Its run is unclear. It is stored before the city hears 200, and sorted afterwards.
+            await db.run(
+                "INSERT INTO unplaced_events (city_url, payload) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                settings().city_url,
+                db.json(event),
+            )
+        self._sort_later(event)
+
+    def _sort_later(self, event: dict) -> None:
         task = asyncio.create_task(self._sort(event))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -511,32 +521,42 @@ class Engine:
         return bool(earlier) and bool(await db.rows(query, earlier, n))
 
     async def _sort(self, event: dict) -> None:
-        """Put an event of unclear origin into its run. The newest run's inbox tells whether it is from there."""
-        async with self._sorting:
-            runs = [r["id"] for r in await db.rows(
-                "SELECT id FROM runs WHERE city_url = %s AND run_id = %s ORDER BY id DESC", settings().city_url, event["run_id"]
-            )]  # fmt: skip
-            worker = await self._worker(runs[0])
-            stored = "SELECT run_pk FROM events WHERE run_pk = ANY(%s) AND n = %s AND payload = %s"
-            for attempt in range(TRIES):
-                if await db.rows(stored, runs, event["n"], db.json(event)):
-                    return
-                try:
-                    if await self._read_missed(worker, True):
-                        break
-                except (CityError, CityUnreachable) as error:
-                    log.warning("Event %s of %s can't be placed yet: %s", event["n"], event["run_id"], error)
-                await asyncio.sleep(2**attempt)
-            else:
-                return  # the next comparison with the inbox finds it, if it belongs to the newest run
-            if await db.rows(stored, runs, event["n"], db.json(event)):
+        """Put an event of unclear origin into its run. Until that works it stays in `unplaced_events`."""
+        for attempt in range(LAST_READS):
+            async with self._sorting:
+                placed = await self._place(event)
+            if placed:
+                await db.run(
+                    "DELETE FROM unplaced_events WHERE city_url = %s AND payload = %s", settings().city_url, db.json(event)
+                )
                 return
-            holders = await db.rows("SELECT run_pk FROM events WHERE run_pk = ANY(%s) AND n = %s", runs, event["n"])
-            taken = {h["run_pk"] for h in holders}
-            earlier = next((pk for pk in runs[1:] if pk not in taken), None)
-            if earlier is not None:
-                log.info("Event %s belongs to an earlier run called %s", event["n"], event["run_id"])
-                await self._save(earlier, event)
+            await asyncio.sleep(min(2**attempt, RECONCILE_EVERY))
+        log.error("Event %s of %s can't be placed in a run; it is tried again after a restart", event["n"], event["run_id"])
+
+    async def _place(self, event: dict) -> bool:
+        """The newest run's inbox tells whether the event is from there. If not, an earlier run that misses it gets it."""
+        runs = [r["id"] for r in await db.rows(
+            "SELECT id FROM runs WHERE city_url = %s AND run_id = %s ORDER BY id DESC", settings().city_url, event["run_id"]
+        )]  # fmt: skip
+        stored = "SELECT run_pk FROM events WHERE run_pk = ANY(%s) AND n = %s AND payload = %s"
+        if await db.rows(stored, runs, event["n"], db.json(event)):
+            return True
+        try:
+            sure = await self._read_missed(await self._worker(runs[0]), True)
+        except (CityError, CityUnreachable) as error:
+            log.warning("Event %s of %s can't be placed yet: %s", event["n"], event["run_id"], error)
+            return False
+        if await db.rows(stored, runs, event["n"], db.json(event)):
+            return True
+        if not sure:
+            return False
+        holders = await db.rows("SELECT run_pk FROM events WHERE run_pk = ANY(%s) AND n = %s", runs, event["n"])
+        taken = {h["run_pk"] for h in holders}
+        earlier = next((pk for pk in runs[1:] if pk not in taken), None)
+        if earlier is not None:
+            log.info("Event %s belongs to an earlier run called %s", event["n"], event["run_id"])
+            await self._save(earlier, event)
+        return True
 
     async def _starts_anew(self, pk: int, event: dict) -> bool:
         """Whether this event can't belong to the newest run with its id, although its number is free there."""
@@ -557,18 +577,21 @@ class Engine:
             if run["status"] == "ENDED":
                 if run["complete"] is not False:
                     return  # a newer run took its id, so the inbox isn't this run's any more
-                if last_reads >= LAST_READS or await self._is_complete(worker.pk):
+                if await self._is_complete(worker.pk):
                     await db.run("UPDATE runs SET complete = true WHERE id = %s", worker.pk)
                     return
-                last_reads += 1
+                if last_reads >= LAST_READS:  # the run stays marked as incomplete
+                    log.error("%s ended, and some of its events are still missing or not handled", worker.run.run_id)
+                    return
             try:
                 await self._read_missed(worker, first)
+                last_reads += run["status"] == "ENDED"
                 if first:
                     await worker.run.sync_clock()
                 wait, first = RECONCILE_EVERY if not last_reads else 2, False
             except CityError as error:
                 if error.code == "RUN_NOT_FOUND":
-                    await db.run("UPDATE runs SET status = 'ENDED', complete = true WHERE id = %s", worker.pk)
+                    await db.run("UPDATE runs SET status = 'ENDED', complete = NULL WHERE id = %s", worker.pk)
                     return
                 wait = min(wait * 2, RECONCILE_EVERY)
                 log.warning("The inbox of %s could not be read: %s", worker.run.run_id, error)
@@ -585,13 +608,11 @@ class Engine:
                 return
 
     async def _is_complete(self, pk: int) -> bool:
-        """Whether every event up to the end is stored and handled."""
-        found = await db.row(
-            """SELECT count(*) AS stored, count(handled_at) AS handled, max(n) FILTER (WHERE kind = 'RUN_ENDED') AS last
-               FROM events WHERE run_pk = %s""",
-            pk,
-        )
-        return found["last"] is not None and found["stored"] >= found["last"] and found["handled"] == found["stored"]
+        """Whether every event from number 1 up to the end is stored and handled, without a gap."""
+        events = await db.rows("SELECT n, kind, handled_at FROM events WHERE run_pk = %s ORDER BY n", pk)
+        last = next((e["n"] for e in events if e["kind"] == "RUN_ENDED"), None)
+        until = [e["n"] for e in events if last and e["n"] <= last]
+        return last is not None and until == list(range(1, last + 1)) and all(e["handled_at"] for e in events)
 
     async def _read_missed(self, worker: RunWorker, whole: bool) -> bool:
         """Ask for what comes after the last number up to which nothing is missing.

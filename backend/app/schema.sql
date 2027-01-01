@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (city_url, run_id, fingerprint)
 );
--- False from the end of a run until every event before the end is stored and handled.
+-- False from the end of a run until every event before the end is stored and handled. It stays false when events
+-- could not be read, and is tried again after a restart. Null: the run goes on, or its inbox can't be read any more.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS complete BOOLEAN;
 
 -- The inbox. An event is stored before we answer 200, and is handled afterwards.
@@ -30,6 +31,14 @@ CREATE TABLE IF NOT EXISTS events (
     PRIMARY KEY (run_pk, n)
 );
 CREATE INDEX IF NOT EXISTS events_unhandled ON events (run_pk, n) WHERE handled_at IS NULL;
+
+-- Events that could belong to two runs with the same id. They wait here, and survive a restart, until that is clear.
+CREATE TABLE IF NOT EXISTS unplaced_events (
+    city_url    TEXT NOT NULL,
+    payload     JSONB NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (city_url, payload)
+);
 
 CREATE TABLE IF NOT EXISTS banks_connected (
     run_pk BIGINT NOT NULL REFERENCES runs(id),
@@ -84,6 +93,9 @@ CREATE TABLE IF NOT EXISTS cases (
     closed_at  TIMESTAMPTZ,
     UNIQUE (run_pk, case_id)
 );
+
+-- What we sent to close the case, until the city confirms it.
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS closing JSONB;
 
 CREATE TABLE IF NOT EXISTS messages (
     run_pk        BIGINT NOT NULL REFERENCES runs(id),

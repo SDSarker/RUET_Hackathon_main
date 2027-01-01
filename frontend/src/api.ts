@@ -13,15 +13,15 @@ export type Step = {
   unsure: string; bank: string | null; detail: { signals?: Signal[] };
 };
 export type CaseAccount = {
-  account_id: string; bank: string; role: string; stolen_in: number; stolen_left: number; score: number | null;
+  key: string; account_id: string; bank: string; role: string; stolen_in: number; stolen_left: number; score: number | null;
   signals: Signal[]; own: boolean; corrected_to: string | null; correction: string | null;
 };
 export type Flow = {
-  ref: string; from_account: string; to_account: string; from_bank: string; to_bank: string; amount: number;
+  ref: string; from_account: string; to_account: string; from_key: string; to_key: string; from_bank: string; to_bank: string; amount: number;
   stolen: number; at: string;
 };
 export type Freeze = {
-  freeze_id: string; account_id: string; bank: string; amount: number; kind: string; status: string; basis: string;
+  freeze_id: string; account_id: string; key?: string; bank: string; amount: number; kind: string; status: string; basis: string;
   at: string; expires_at: string | null; case_id?: string; case_link?: number; run_id?: string;
 };
 export type Line = { at: string; kind: "ASKED" | "AVAILABLE" | "LATER" | "NONE" | "REPLIED" | "FINAL" | "CLOSED"; info: string | null; text: string; files: number };

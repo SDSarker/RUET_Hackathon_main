@@ -8,8 +8,8 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
   const { id } = useParams();
   const { data, error, reload } = useLive<CaseDetail>(`${base}/cases/${id}`, 4);
   if (!data) return <Loading error={error} />;
-  const victims = new Set(data.accounts.filter((a) => a.role === "VICTIM").map((a) => a.account_id));
-  const returned = data.flows.filter((f) => victims.has(f.to_account)).reduce((sum, f) => sum + f.stolen, 0);
+  const victims = new Set(data.accounts.filter((a) => a.role === "VICTIM").map((a) => a.key));
+  const returned = data.flows.filter((f) => victims.has(f.to_key)).reduce((sum, f) => sum + f.stolen, 0);
   const lost = data.flows.filter((f) => f.to_account === "CASH").reduce((sum, f) => sum + f.stolen, 0);
   return (
     <>
@@ -47,7 +47,7 @@ export function CasePage({ base }: { base: "/admin" | "/bank" }) {
           {data.accounts.some((a) => a.role !== "VICTIM") && (
             <section><h2>Accounts on the trail</h2>
               {data.accounts.filter((a) => a.role !== "VICTIM").map((a) => (
-                <AccountCard key={a.account_id} account={a} caseId={data.id} canCorrect={base === "/bank" && a.own} onSaved={reload} />
+                <AccountCard key={a.key} account={a} caseId={data.id} canCorrect={base === "/bank" && a.own} onSaved={reload} />
               ))}</section>
           )}
           {data.linked.length > 0 && (

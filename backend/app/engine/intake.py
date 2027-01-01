@@ -45,13 +45,22 @@ async def read(run: Run, event: dict) -> MessageReading:
     )
     pdfs, unsure = await download_all(run, event["attachments"])
     purpose = Purpose("read message", run.pk, event["id"])
-    reading = None
-    for files in [pdfs, []] if pdfs else [[]]:  # a file that can't be read must not hide the text
+
+    async def reading_with(files: list[bytes]) -> MessageReading | None:
         try:
-            reading = await read_message(purpose, event["text"], event["customer"], event["bank"], files)
-            break
+            return await read_message(purpose, event["text"], event["customer"], event["bank"], files)
         except LlmUnavailable:
-            unsure = "An attached file could not be read, so only the text was used"
+            return None
+
+    reading = await reading_with(pdfs)
+    if reading is None and len(pdfs) > 1:  # one broken file must not hide the others, so each is tried alone
+        alone = await asyncio.gather(*(reading_with([pdf]) for pdf in pdfs))
+        good = [pdf for pdf, found in zip(pdfs, alone, strict=True) if found]
+        if good:
+            reading = (await reading_with(good) if len(good) > 1 else None) or next(filter(None, alone))
+            unsure = f"{len(pdfs) - len(good)} of {len(pdfs)} attached files could not be read"
+    if reading is None and pdfs:  # and no file may hide the text
+        reading, unsure = await reading_with([]), "An attached file could not be read, so only the text was used"
     if reading is None:
         reading, unsure = _plain_reading(event), "The language model was not available, so simple rules read this message"
     for ref in [event["transfer_ref"], *TRANSFER_ID.findall(event["text"])]:
@@ -157,9 +166,10 @@ class FrontDesk:
         release = reading.kind == "RELEASE_REQUEST"
         verified = {} if release else await self._verified_payments(reporter, reading.transfer_ids)
         same = None if release else await self._same_theft(reporter, reading, verified)
-        if same and same.status == "OPEN":
-            await self._join(same, reporter, reading, verified)
+        if same and same.status == "OPEN" and await self._join(same, reporter, reading, verified):
             return same
+        if same and same.outcome == "REJECTED":
+            same = None  # it was refused while we waited to join it
         state = CaseState(
             reporters=[reporter],
             owner_name=reading.owner_name or (customer["name"] if reporter.owner else None),
@@ -249,12 +259,19 @@ class FrontDesk:
         # A case that has not found its payment yet will take one of those that fit.
         return len(fitting - known) > (0 if known else 1)
 
-    async def _join(self, case: CaseFile, reporter: Reporter, reading: MessageReading, verified: dict[str, str]) -> None:
-        """Only payments from the records join the case. What else a second caller claims stays in their message."""
+    async def _join(self, case: CaseFile, reporter: Reporter, reading: MessageReading, verified: dict[str, str]) -> bool:
+        """Only payments from the records join the case. What else a second caller claims stays in their message.
+
+        False if the case was closed in the meantime, or the city has the message in another case.
+        """
         async with case.lock:
+            if case.status != "OPEN":
+                return False
             try:
                 await self.run.city.add_message(self.run.run_id, case.case_id, reporter.message_id)
             except CityError as error:
+                if error.code == "CASE_CLOSED" or (error.code == "MESSAGE_IN_CASE" and error.body.get("case_id") != case.case_id):
+                    return False
                 if error.code != "MESSAGE_IN_CASE":
                     raise
             state = case.state
@@ -281,6 +298,7 @@ class FrontDesk:
             )
             await case.save()
         await self._tell_joined(case, reporter)
+        return True
 
     async def _tell_joined(self, case: CaseFile, reporter: Reporter) -> None:
         facts = THIRD_PARTY_FACTS if not reporter.owner else [

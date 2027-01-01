@@ -17,7 +17,7 @@ class Case:
     def __init__(self, accounts, owner=True, **state):
         reporter = Reporter(message_id="MSG-1", customer_id="C-1", name="Asha Roy", bank="BCB", accounts=["BC-1", "DW-1"],
                             owner=owner, language="English", summary="")  # fmt: skip
-        self.pk, self.banks, self.unsure = 1, set(), []
+        self.pk, self.banks, self.unsure, self.told, self.asked = 1, set(), [], [], []
         self.state = CaseState(reporters=[reporter], **state)
         self.caller, self.accounts = reporter, accounts
         self.run = SimpleNamespace(pk=1, run_id="R-1", now=lambda: NOW, account=self._account, rule=self._rule,
@@ -32,8 +32,11 @@ class Case:
     async def _transfer(self, _run, ref):
         return {"from_account": "BC-1"}
 
-    async def tell_once(self, *_, **__):
-        pass
+    async def tell_once(self, _note, _kind, title, reason="", **_):
+        self.told.append(f"{title}. {reason}")
+
+    async def ask(self, info, _why):
+        self.asked.append(info)
 
     def doubt(self, text):
         self.unsure.append(text)
@@ -89,14 +92,18 @@ async def test_a_theft_through_the_victims_own_account_is_not_refused(judge):
 
 @pytest.mark.parametrize(("about", "role"), [("NB-1", "INNOCENT"), ("NB-7", "UNCLEAR")])
 async def test_a_correction_counts_fully_only_for_its_own_account(judge, about, role):
-    correction = {"id": 1, "account_id": about, "should_be": "INNOCENT", "reason": "I know them"}
+    correction = {"id": 1, "account_id": about, "should_be": "INNOCENT", "reason": "I know them",
+                  "case_pk": 7, "case_id": "K-7", "run_id": "R-7", "at": NOW}  # fmt: skip
     assert (await judge(Case({}), stolen("NB-1"), {"NB-1": mule("NB-1")}, correction))["NB-1"].role == role
 
 
 async def test_a_clear_theft_is_still_frozen_after_a_correction_of_another_account(judge):
-    correction = {"id": 1, "account_id": "NB-7", "should_be": "INNOCENT", "reason": "I know them"}
+    correction = {"id": 1, "account_id": "NB-7", "should_be": "INNOCENT", "reason": "I know them",
+                  "case_pk": 7, "case_id": "K-7", "run_id": "R-7", "at": NOW}  # fmt: skip
     case = Case({}, answers={"HOW_IT_HAPPENED": Answer(status="AVAILABLE", reading={"how": "TRICKED"})})
     assert (await judge(case, stolen("NB-1"), {"NB-1": mule("NB-1")}, correction))["NB-1"].role == "SUSPECT"
+    used = next(t for t in case.told if "officer's correction" in t)  # also when the decision stays the same
+    assert "Correction 1 from K-7 in R-7: I know them. Score 6 became 5, and the decision stays the same" in used
 
 
 @pytest.mark.parametrize(("parts", "role"), [(2, "UNCLEAR"), (4, "SUSPECT")])
@@ -118,6 +125,31 @@ async def test_another_payment_joins_only_when_it_fits_the_missing_amount(claime
     doctor = payment("TX-2", 25_000, "DW-7", minutes_ago=20, incoming=False)
     case = Case({"BC-1": account("BC-1", [lost, doctor])}, claimed_amount=claimed)
     assert [p.ref for _, p in await theft._siblings(case, [("BC-1", lost)])] == found
+
+
+@pytest.mark.parametrize(
+    ("amounts", "found"),
+    [
+        ([4_000], ["TX-2"]),
+        ([4_000, 4_000], None),  # either could be the missing one, and both together are more than was lost
+        ([4_000, 2_500], ["TX-2"]),
+        ([2_000, 2_000], ["TX-2", "TX-3"]),
+        ([2_000, 2_000, 4_000], None),
+    ],
+)
+async def test_payments_are_never_counted_together_beyond_the_loss(amounts, found):
+    lost = payment("TX-1", 6_000, "NB-1", incoming=False)
+    others = [payment(f"TX-{n}", a, f"DW-{n}", minutes_ago=20 + n, incoming=False) for n, a in enumerate(amounts, 2)]
+    case = Case({"BC-1": account("BC-1", [lost, *others])}, claimed_amount=10_000)
+    assert sorted(p.ref for _, p in await theft._siblings(case, [("BC-1", lost)])) == (found or [])
+    assert (case.asked == ["TRANSACTION_ID"]) is (found is None) and bool(case.unsure) is (found is None)
+
+
+async def test_of_two_possible_payments_the_one_to_the_same_thief_counts():
+    lost = payment("TX-1", 6_000, "NB-1", incoming=False)
+    others = [payment(f"TX-{n}", 4_000, to, minutes_ago=20 + n, incoming=False) for n, to in ((2, "NB-1"), (3, "DW-3"))]
+    case = Case({"BC-1": account("BC-1", [lost, *others])}, claimed_amount=10_000)
+    assert [p.ref for _, p in await theft._siblings(case, [("BC-1", lost)])] == ["TX-2"]
 
 
 @pytest.mark.parametrize(("named", "believed"), [("Somebody Else", False), ("Asha", True), (None, True)])

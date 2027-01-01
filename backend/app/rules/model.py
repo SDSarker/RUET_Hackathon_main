@@ -1,10 +1,14 @@
 """What a bank document says about freezes, in a form that code can follow."""
 
+from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Proof = Literal["TRACE", "ACCOUNT_CHECK", "STATEMENT", "POLICE_REPORT"]
+
+# A model read these numbers in a document, so they are checked before code follows them. The limits are
+# checked here and not in the schema, because not every model provider accepts limits in a schema.
 
 
 class FreezeTerms(BaseModel):
@@ -21,6 +25,20 @@ class FreezeTerms(BaseModel):
     confirm_proofs: list[Proof] = Field(default_factory=list, description="Proof needed to confirm a temporary freeze")
     confirm_police_report_above: int | None = Field(None, description="Confirming ABOVE this amount also needs a police report")
 
+    @field_validator("max_per_request", "minutes")
+    @classmethod
+    def positive(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            raise ValueError("must be more than 0, or null")
+        return value
+
+    @field_validator("police_report_above", "approval_above", "confirm_police_report_above")
+    @classmethod
+    def not_negative(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValueError("must not be negative")
+        return value
+
 
 class Usual(BaseModel):
     account_type: str = Field(description="Upper case, such as STUDENT")
@@ -31,6 +49,11 @@ class Usual(BaseModel):
 class NightDesk(BaseModel):
     starts: str = Field(description="24-hour HH:MM from which requests need the NIGHT channel")
     ends: str = Field(description="24-hour HH:MM until which requests need the NIGHT channel")
+
+    @field_validator("starts", "ends")
+    @classmethod
+    def clock(cls, value: str) -> str:
+        return datetime.strptime(value.strip(), "%H:%M").strftime("%H:%M")
 
 
 class DocumentRule(BaseModel):

@@ -19,6 +19,12 @@ HOLDING = ("STARTING", "ACTIVE", "UNDER_REVIEW")
 LIST_IS_OLD = 2.5  # city minutes
 MAX_LISTS = 12
 
+# SQL: whether the cases `me` and `c` have the same victim, by an account that lost money or by the owner who wrote.
+SAME_VICTIM = """(EXISTS (SELECT 1 FROM case_accounts x JOIN case_accounts y USING (account_id)
+      WHERE x.case_pk = me.id AND y.case_pk = c.id AND x.role = 'VICTIM' AND y.role = 'VICTIM')
+   OR EXISTS (SELECT 1 FROM jsonb_array_elements(me.state->'reporters') p, jsonb_array_elements(c.state->'reporters') q
+      WHERE p->>'customer_id' = q->>'customer_id' AND (p->>'owner')::boolean AND (q->>'owner')::boolean))"""
+
 
 class Reporter(BaseModel):
     """Somebody who wrote about this case."""
@@ -74,6 +80,7 @@ class CaseFile:
         self.kind: str = record["kind"]
         self.status: str = record["status"]
         self.outcome: str | None = record["outcome"]
+        self.closing: dict | None = record["closing"]  # what we sent to close the case, until the city confirms it
         self.opened_at: datetime = record["opened_at"]
         self.state = CaseState.model_validate(record["state"])
         self.banks: set[str] = set(record["banks"])
@@ -439,28 +446,65 @@ class CaseFile:
                 target.append(bank)
 
     async def leave_unfinished(self) -> None:
-        """The run ended first. The record must not claim that the city has our answer."""
+        """The run ended first. The record must not claim that the city has our answer, unless it has."""
+        if self.closing and (outcome := await self._outcome_in_city()):
+            await self._closed(outcome)
+            return
         self.status = "UNFINISHED"
         await db.run("UPDATE cases SET status = 'UNFINISHED' WHERE id = %s", self.pk)
         await self.tell("ERROR", "The run ended before this case was closed")
 
     async def close(self, outcome: str, to_caller: str, to_bank: str, reason: str, evidence: list[str]) -> None:
-        body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
+        """Close the case. What we send is stored first, so that our record and the city's can't differ.
+
+        When the answer gets lost, the case may be closed already. Then exactly the same is sent again.
+        """
+        if not self.closing:
+            body = {"outcome": outcome, "message_to_caller": to_caller, "report_to_bank": to_bank, "evidence": evidence}
+            await self._plan_closing({"body": body, "reason": reason, "sent": False})
+        await self.close_again()
+
+    async def close_again(self) -> None:
+        plan = self.closing
         try:
-            await self.run.city.close_case(self.run.run_id, self.case_id, body)
+            await self.run.city.close_case(self.run.run_id, self.case_id, plan["body"])
         except CityError as error:
             if error.code == "RUN_FINISHED":
                 await self.leave_unfinished()
                 return
             if error.code != "CASE_CLOSED":
+                if error.status == 504:
+                    await self._plan_closing(plan | {"sent": True})
+                elif not plan["sent"]:
+                    await self._plan_closing(None)  # certainly not closed, so the next try may say something new
                 raise
-        self.status, self.outcome = "CLOSED", outcome
+            await self._closed(await self._outcome_in_city() or plan["body"]["outcome"])
+            return
+        except CityUnreachable:
+            await self._plan_closing(plan | {"sent": True})
+            raise
+        await self._closed(plan["body"]["outcome"])
+
+    async def _plan_closing(self, plan: dict | None) -> None:
+        self.closing = plan
+        await db.run("UPDATE cases SET closing = %s WHERE id = %s", db.json(plan) if plan else None, self.pk)
+
+    async def _outcome_in_city(self) -> str | None:
+        """How the city's record says that this case was closed, or None if it is open there."""
+        cases = (await self.run.city.run(self.run.run_id))["cases"]
+        return next((c["outcome"] for c in cases if c["case_id"] == self.case_id and c["closed_at"]), None)
+
+    async def _closed(self, outcome: str) -> None:
+        body, reason = self.closing["body"], self.closing["reason"]
+        if outcome != body["outcome"]:
+            self.doubt(f"The city's record says {outcome}, and we had meant {body['outcome']}")
+        self.status, self.outcome, self.closing = "CLOSED", outcome, None
         await db.run(
             """UPDATE cases SET status = 'CLOSED', outcome = %s, message_to_caller = %s, report_to_bank = %s,
-                                closed_at = %s WHERE id = %s""",
+                                closed_at = %s, closing = NULL WHERE id = %s""",
             outcome,
-            to_caller,
-            to_bank,
+            body["message_to_caller"],
+            body["report_to_bank"],
             self.run.now(),
             self.pk,
         )
@@ -468,7 +512,7 @@ class CaseFile:
             "CLOSE",
             f"Closed: {outcome.replace('_', ' ').lower()}",
             reason,
-            evidence=evidence,
+            evidence=body["evidence"],
             unsure="; ".join(self.unsure),
         )
         await self.save()

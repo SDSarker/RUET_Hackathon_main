@@ -58,7 +58,7 @@ cd backend && uv sync && uv run uvicorn app.main:app --port 8000
 cd frontend && pnpm install && pnpm dev
 ```
 
-Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, and `cd frontend && pnpm build`.
+Tests and checks: `cd backend && uv run pytest && uv run ruff check app tests`, and `cd frontend && pnpm build && pnpm test`.
 
 The tests about restarts, lost answers and privacy need a database of their own, which they empty: set `TEST_DATABASE_URL` to a spare PostgreSQL database. Without it they are skipped.
 
@@ -77,6 +77,7 @@ The tests about restarts, lost answers and privacy need a database of their own,
 | A temporary freeze ends | It is renewed early, until the police report is there |
 | Gemini fails | One more try, then a smaller model, then simple rules. The case says that it is unsure. Money is never released without a checked statement |
 | A reply does not get through | It is not recorded as sent, and is tried again |
+| The answer to closing a case gets lost | What we send is stored first. Exactly the same is sent again, so our record and the city's agree |
 
 ## The code
 
@@ -98,7 +99,7 @@ Each call stores its tokens and price. The admin panel shows the total and the c
 
 | Task | How to check it |
 |---|---|
-| Linked cases | Open a case whose suspicious account also received another victim's money. "Linked cases" is on the right |
+| Linked cases | Open a case whose suspicious account also received another victim's money. "Linked cases" is on the right. A second case of the same victim is not shown there |
 | Money map | Open any theft case. The map shows each step and what was frozen |
-| Officers' corrections | In the bank portal, open a case and choose "This decision is wrong" at an account of your bank. A later case with a similar account uses the correction, and shows it in its steps |
+| Officers' corrections | In the bank portal, open a case and choose "This decision is wrong" at an account of your bank. A later case with a similar account uses the correction. Its steps name the correction, the case it came from, and the score before and after |
 | Private logs | `docker compose logs service` contains no phone number. [`privacy.py`](backend/app/privacy.py) hides them in every line |
